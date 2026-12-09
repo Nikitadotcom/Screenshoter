@@ -10,7 +10,7 @@ namespace SkrinshoterClone.Views;
 public partial class FloatingLauncherWindow : Window
 {
     private const uint WdaExcludeFromCapture = 0x00000011;
-    private const double ExpandedWidth = 300;
+    private const double ExpandedWidth = 334;
     private const double ExpandedHeight = 54;
     private const double CollapsedSize = 50;
 
@@ -28,6 +28,7 @@ public partial class FloatingLauncherWindow : Window
     public event EventHandler? RegionScreenshotRequested;
     public event EventHandler? WindowScreenshotRequested;
     public event EventHandler? ScreenScreenshotRequested;
+    public event EventHandler? EditorRequested;
     public event EventHandler? RecordAreaRequested;
     public event EventHandler? RecordScreenRequested;
     public event EventHandler? SettingsRequested;
@@ -151,6 +152,9 @@ public partial class FloatingLauncherWindow : Window
 
     private void Screen_Click(object sender, RoutedEventArgs e) =>
         ScreenScreenshotRequested?.Invoke(this, EventArgs.Empty);
+
+    private void Editor_Click(object sender, RoutedEventArgs e) =>
+        EditorRequested?.Invoke(this, EventArgs.Empty);
 
     private void RecordArea_Click(object sender, RoutedEventArgs e) =>
         RecordAreaRequested?.Invoke(this, EventArgs.Empty);

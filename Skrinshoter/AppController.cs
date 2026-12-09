@@ -285,6 +285,17 @@ public sealed class AppController : IDisposable
             await Task.Delay(TimeSpan.FromSeconds(seconds));
     }
 
+    private void OpenEditorFromClipboard()
+    {
+        var image = ScreenshotSaver.TryGetClipboardImage();
+        if (image == null)
+            return;
+
+        var editor = Track(new EditorWindow(image, _settings.Current));
+        editor.Show();
+        editor.Activate();
+    }
+
     private void HandleScreenshot(System.Windows.Media.Imaging.BitmapSource image)
     {
         var settings = _settings.Current;
@@ -534,6 +545,7 @@ public sealed class AppController : IDisposable
         panel.RegionScreenshotRequested += (_, _) => OnUi(() => _ = MakeRegionScreenshotAsync(fromTray: true));
         panel.WindowScreenshotRequested += (_, _) => OnUi(() => _ = MakeWindowScreenshotAsync(fromTray: true));
         panel.ScreenScreenshotRequested += (_, _) => OnUi(() => _ = MakeFullScreenScreenshotAsync(fromTray: true));
+        panel.EditorRequested += (_, _) => OnUi(OpenEditorFromClipboard);
         panel.RecordAreaRequested += (_, _) => OnUi(() => _ = ToggleRecordingAsync(fullScreen: false, fromTray: true));
         panel.RecordScreenRequested += (_, _) => OnUi(() => _ = ToggleRecordingAsync(fullScreen: true, fromTray: true));
         panel.SettingsRequested += (_, _) => OnUi(() => _ = ShowSettingsAsync());
