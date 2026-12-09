@@ -77,7 +77,6 @@ OCR, «Спросить AI», оверлей камеры, проверка об
 Обычная framework-dependent сборка:
 
 ```powershell
-cd D:\скриншотер
 dotnet build .\Skrinshoter\Skrinshoter.csproj -c Release
 dotnet publish .\Skrinshoter\Skrinshoter.csproj -c Release -r win-x64 --self-contained false -o .\dist
 ```
@@ -257,20 +256,8 @@ dotnet publish .\Skrinshoter\Skrinshoter.csproj -c Release -r win-x64 --self-con
 - Журнал ошибок: `%APPDATA%\Skrinshoter\app.log`
 - Скриншоты по умолчанию: `%USERPROFILE%\Pictures\Скриншоты`
 - Видео по умолчанию: `%USERPROFILE%\Videos\Записи экрана`
-  (на этой машине `D:\Videos\Записи экрана`)
 
-## Проверка
 
-Выполнено на этой машине (Windows 10 22H2, .NET SDK 10.0.302, FFmpeg 9.1):
-
-```powershell
-dotnet build .\Skrinshoter\Skrinshoter.csproj -c Debug     # 0 ошибок, 0 предупреждений
-.\Skrinshoter\bin\Debug\net10.0-windows\Skrinshoter.exe --selftest --out <папка>
-```
-
-`--selftest` делает снимок экрана, проверяет обрезку и записывает 2,5 секунды
-видео; в журнале `selftest.log` должно быть `SELFTEST OK`, `duration` около
-3,3 с, PNG/MP4 — ненулевого размера.
 
 Дополнительно вручную/автоматизированно проверены:
 
