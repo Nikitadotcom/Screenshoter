@@ -383,19 +383,26 @@ public partial class FloatingLauncherWindow : Window
         if (_state != PanelState.Floating)
             return false;
 
-        var work = ScreenInfo.GetCursorWorkArea();
+        if (!GetCursorPos(out var cursor))
+            return false;
+
+        var work = ScreenInfo.GetWorkAreaForPoint(cursor.X, cursor.Y);
         var dpi = VisualTreeHelper.GetDpi(this);
         var workLeft = work.Left / dpi.DpiScaleX;
         var workTop = work.Top / dpi.DpiScaleY;
         var workRight = (work.Left + work.Width) / dpi.DpiScaleX;
         var workBottom = (work.Top + work.Height) / dpi.DpiScaleY;
+        var cursorX = cursor.X / dpi.DpiScaleX;
+        var cursorY = cursor.Y / dpi.DpiScaleY;
 
+        // Прилипаем по положению курсора, а не окна: при перетаскивании
+        // за иконку окно уходит за край экрана раньше курсора.
         var distances = new[]
         {
-            (Edge: DockEdge.Left, Distance: Math.Abs(Left - workLeft)),
-            (Edge: DockEdge.Right, Distance: Math.Abs(Left + Width - workRight)),
-            (Edge: DockEdge.Top, Distance: Math.Abs(Top - workTop)),
-            (Edge: DockEdge.Bottom, Distance: Math.Abs(Top + Height - workBottom))
+            (Edge: DockEdge.Left, Distance: Math.Abs(cursorX - workLeft)),
+            (Edge: DockEdge.Right, Distance: Math.Abs(workRight - cursorX)),
+            (Edge: DockEdge.Top, Distance: Math.Abs(cursorY - workTop)),
+            (Edge: DockEdge.Bottom, Distance: Math.Abs(workBottom - cursorY))
         };
 
         var nearest = distances.OrderBy(item => item.Distance).First();
@@ -404,9 +411,7 @@ public partial class FloatingLauncherWindow : Window
 
         _dockEdge = nearest.Edge;
         _dockWorkArea = work;
-        _dockCenter = nearest.Edge is DockEdge.Left or DockEdge.Right
-            ? Top + Height / 2
-            : Left + Width / 2;
+        _dockCenter = nearest.Edge is DockEdge.Left or DockEdge.Right ? cursorY : cursorX;
 
         CollapseToTab();
         return true;
@@ -429,6 +434,7 @@ public partial class FloatingLauncherWindow : Window
         }
 
         UpdateOrientation(Orientation.Horizontal);
+        ClampDockCenter(TabRadius);
         PositionCollapsed();
         AppIcon.ToolTip = "Развернуть панель или перетащить";
 
@@ -524,8 +530,8 @@ public partial class FloatingLauncherWindow : Window
     {
         DockEdge.Left => "M 0,0 A 28,28 0 0 1 0,56 Z",
         DockEdge.Right => "M 28,0 A 28,28 0 0 0 28,56 Z",
-        DockEdge.Top => "M 0,0 A 28,28 0 0 1 56,0 Z",
-        DockEdge.Bottom => "M 0,28 A 28,28 0 0 0 56,28 Z",
+        DockEdge.Top => "M 0,0 A 28,28 0 0 0 56,0 Z",
+        DockEdge.Bottom => "M 0,28 A 28,28 0 0 1 56,28 Z",
         _ => "M 0,0 A 28,28 0 0 1 0,56 Z"
     };
 
