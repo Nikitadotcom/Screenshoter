@@ -59,6 +59,7 @@ public sealed class AppController : IDisposable
     {
         _tray.RegionScreenshotRequested += (_, _) => OnUi(() => _ = MakeRegionScreenshotAsync(fromTray: true));
         _tray.ActiveWindowScreenshotRequested += (_, _) => OnUi(() => _ = MakeWindowScreenshotAsync(fromTray: true));
+        _tray.WindowPickerScreenshotRequested += (_, _) => OnUi(() => _ = MakeWindowPickerScreenshotAsync(fromTray: true));
         _tray.ScreenScreenshotRequested += (_, _) => OnUi(() => _ = MakeFullScreenScreenshotAsync(fromTray: true));
         _tray.RecordAreaRequested += (_, _) => OnUi(() => _ = ToggleRecordingAsync(fullScreen: false, fromTray: true));
         _tray.RecordScreenRequested += (_, _) => OnUi(() => _ = ToggleRecordingAsync(fullScreen: true, fromTray: true));
@@ -105,6 +106,9 @@ public sealed class AppController : IDisposable
             case "window":
                 _ = MakeWindowScreenshotAsync();
                 break;
+            case "pick":
+                _ = MakeWindowPickerScreenshotAsync();
+                break;
             case "full":
                 _ = MakeFullScreenScreenshotAsync();
                 break;
@@ -123,6 +127,7 @@ public sealed class AppController : IDisposable
         ThemeService.Apply(s.Theme);
         _tray.NotificationsEnabled = s.ShowNotifications;
         AutostartService.Apply(s.AutostartOn);
+        _floatingWindow?.SetIdleOpacity(s.FloatingPanelIdleOpacity);
         _tray.UpdateQualityChecks(s.ScreenshotFormat, s.JpegQuality, s.VideoQuality);
 
         var failures = RegisterHotkeys();
@@ -143,6 +148,7 @@ public sealed class AppController : IDisposable
 
         Register("region", s.HotkeyRegionScreenshot, "Скриншот области", failures);
         Register("window", s.HotkeyActiveWindowScreenshot, "Скриншот окна", failures);
+        Register("pick", s.HotkeyWindowPicker, "Скриншот с выбором окна", failures);
         Register("full", s.HotkeyFullScreenshot, "Скриншот экрана", failures);
         Register("record", s.HotkeyRecordVideo, "Запись видео", failures);
         Register("pause", s.HotkeyPauseVideo, "Пауза записи", failures);
@@ -252,6 +258,45 @@ public sealed class AppController : IDisposable
         }
     }
 
+    public async Task MakeWindowPickerScreenshotAsync(bool fromTray = false)
+    {
+        if (_busy)
+            return;
+        _busy = true;
+        HideFloatingPanel();
+        try
+        {
+            if (fromTray)
+                await Task.Delay(350);
+            await ApplyDelayAsync();
+
+            var virtualRect = _capture.GetVirtualScreenRect();
+            var background = _capture.CaptureVirtualScreen(_settings.Current.CaptureCursor);
+            var picker = Track(new WindowPickerWindow(background, virtualRect));
+            if (picker.ShowDialog() != true)
+                return;
+
+            var target = picker.TargetRectPixels;
+            var crop = new Int32Rect(
+                (int)Math.Round(target.X - virtualRect.X),
+                (int)Math.Round(target.Y - virtualRect.Y),
+                Math.Max(1, (int)Math.Round(target.Width)),
+                Math.Max(1, (int)Math.Round(target.Height)));
+
+            var image = ScreenCaptureService.Crop(background, crop);
+            HandleScreenshot(image);
+        }
+        catch (Exception ex)
+        {
+            ReportError("Не удалось сделать скриншот окна", ex);
+        }
+        finally
+        {
+            RestoreFloatingPanel();
+            _busy = false;
+        }
+    }
+
     public async Task MakeFullScreenScreenshotAsync(bool fromTray = false)
     {
         if (_busy)
@@ -285,25 +330,62 @@ public sealed class AppController : IDisposable
             await Task.Delay(TimeSpan.FromSeconds(seconds));
     }
 
+    private void OpenEditorFromClipboard()
+    {
+        var image = ScreenshotSaver.TryGetClipboardImage();
+        if (image == null)
+            return;
+
+        var editor = Track(new EditorWindow(image, _settings.Current));
+        editor.Show();
+        editor.Activate();
+    }
+
     private void HandleScreenshot(System.Windows.Media.Imaging.BitmapSource image)
     {
-        if (_settings.Current.OpenEditorAfterCapture)
+        var settings = _settings.Current;
+        string? savedPath = null;
+        var copied = false;
+
+        if (settings.SaveScreenshotToFolder)
         {
-            var editor = Track(new EditorWindow(image, _settings.Current));
+            try
+            {
+                savedPath = ScreenshotSaver.Save(image, settings);
+            }
+            catch (Exception ex)
+            {
+                ReportError("Не удалось сохранить скриншот", ex);
+            }
+        }
+
+        if (settings.CopyScreenshotToClipboard)
+            copied = ScreenshotSaver.TryCopyToClipboard(image);
+
+        if (settings.OpenEditorAfterCapture)
+        {
+            var editor = Track(new EditorWindow(image, settings));
             editor.Show();
             editor.Activate();
             return;
         }
 
-        var path = ScreenshotSaver.Save(image, _settings.Current);
-        var copied = _settings.Current.CopyScreenshotToClipboard && ScreenshotSaver.TryCopyToClipboard(image);
-        if (_settings.Current.PlaySound)
+        if (settings.PlaySound)
             SystemSounds.Asterisk.Play();
 
+        var details = new List<string>();
+        if (savedPath != null)
+            details.Add(Path.GetFileName(savedPath));
+        if (copied)
+            details.Add("скопировано в буфер");
+
+        if (details.Count == 0)
+            return;
+
         _tray.Notify(
-            "Скриншот сохранён",
-            Path.GetFileName(path) + (copied ? " · скопировано в буфер" : string.Empty),
-            () => ScreenshotSaver.OpenFile(path));
+            savedPath != null ? "Скриншот сохранён" : "Скриншот скопирован",
+            string.Join(" · ", details),
+            savedPath != null ? () => ScreenshotSaver.OpenFile(savedPath) : null);
     }
 
     public async Task ToggleRecordingAsync(bool fullScreen, bool fromTray)
@@ -505,9 +587,12 @@ public sealed class AppController : IDisposable
         }
 
         var panel = Track(new FloatingLauncherWindow());
+        panel.SetIdleOpacity(_settings.Current.FloatingPanelIdleOpacity);
         panel.RegionScreenshotRequested += (_, _) => OnUi(() => _ = MakeRegionScreenshotAsync(fromTray: true));
         panel.WindowScreenshotRequested += (_, _) => OnUi(() => _ = MakeWindowScreenshotAsync(fromTray: true));
+        panel.WindowPickerRequested += (_, _) => OnUi(() => _ = MakeWindowPickerScreenshotAsync(fromTray: true));
         panel.ScreenScreenshotRequested += (_, _) => OnUi(() => _ = MakeFullScreenScreenshotAsync(fromTray: true));
+        panel.EditorRequested += (_, _) => OnUi(OpenEditorFromClipboard);
         panel.RecordAreaRequested += (_, _) => OnUi(() => _ = ToggleRecordingAsync(fullScreen: false, fromTray: true));
         panel.RecordScreenRequested += (_, _) => OnUi(() => _ = ToggleRecordingAsync(fullScreen: true, fromTray: true));
         panel.SettingsRequested += (_, _) => OnUi(() => _ = ShowSettingsAsync());
@@ -655,6 +740,7 @@ public sealed class AppController : IDisposable
     {
         "region" => "Скриншот области",
         "window" => "Скриншот окна",
+        "pick" => "Скриншот с выбором окна",
         "full" => "Скриншот экрана",
         "record" => "Запись видео",
         "pause" => "Пауза записи",
@@ -665,6 +751,7 @@ public sealed class AppController : IDisposable
     {
         "region" => _settings.Current.HotkeyRegionScreenshot,
         "window" => _settings.Current.HotkeyActiveWindowScreenshot,
+        "pick" => _settings.Current.HotkeyWindowPicker,
         "full" => _settings.Current.HotkeyFullScreenshot,
         "record" => _settings.Current.HotkeyRecordVideo,
         "pause" => _settings.Current.HotkeyPauseVideo,

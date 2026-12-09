@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 namespace SkrinshoterClone.Services;
@@ -31,6 +32,29 @@ public static class ScreenInfo
     {
         var monitor = MonitorFromPoint(new POINT { X = 0, Y = 0 }, MONITOR_DEFAULTTOPRIMARY);
         return GetWorkArea(monitor) ?? GetVirtualScreen();
+    }
+
+    public static IReadOnlyList<ScreenArea> GetWorkAreas()
+    {
+        var areas = new List<ScreenArea>();
+
+        bool Collect(IntPtr monitor, IntPtr hdc, ref RECT rect, IntPtr data)
+        {
+            var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (GetMonitorInfo(monitor, ref info))
+            {
+                areas.Add(new ScreenArea(
+                    info.rcWork.Left,
+                    info.rcWork.Top,
+                    Math.Max(1, info.rcWork.Right - info.rcWork.Left),
+                    Math.Max(1, info.rcWork.Bottom - info.rcWork.Top)));
+            }
+
+            return true;
+        }
+
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, Collect, IntPtr.Zero);
+        return areas;
     }
 
     public static ScreenArea GetVirtualScreen()
@@ -88,6 +112,11 @@ public static class ScreenInfo
         public RECT rcWork;
         public uint dwFlags;
     }
+
+    private delegate bool MonitorEnumProc(IntPtr monitor, IntPtr hdc, ref RECT rect, IntPtr data);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out POINT lpPoint);

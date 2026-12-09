@@ -16,8 +16,8 @@ public partial class SettingsWindow : Window
     private readonly SettingsService _settings;
     private readonly IReadOnlyList<string> _audioDevices;
     private readonly Func<string, string?> _probeHotkey;
-    private readonly HotkeyBox[] _hotkeyBoxes = new HotkeyBox[5];
-    private readonly TextBlock?[] _hotkeyStatuses = new TextBlock?[5];
+    private readonly HotkeyBox[] _hotkeyBoxes = new HotkeyBox[6];
+    private readonly TextBlock?[] _hotkeyStatuses = new TextBlock?[6];
     private bool _loading = true;
     private bool _qualityPresetGuard;
     private bool _saved;
@@ -51,6 +51,8 @@ public partial class SettingsWindow : Window
         NotificationsCheck.IsChecked = s.ShowNotifications;
         CursorCheck.IsChecked = s.CaptureCursor;
         DelayBox.Text = s.CaptureDelaySeconds.ToString();
+        PanelOpacitySlider.Value = s.FloatingPanelIdleOpacity;
+        PanelOpacityText.Text = s.FloatingPanelIdleOpacity + "%";
         ThemeCombo.SelectedIndex = s.Theme == "dark" ? 1 : 0;
 
         ScreenshotPathBox.Text = s.ScreenshotsPath;
@@ -59,6 +61,7 @@ public partial class SettingsWindow : Window
         QualityText.Text = s.JpegQuality.ToString();
         ScreenshotTemplateBox.Text = s.ScreenshotFileNameTemplate;
         OpenEditorCheck.IsChecked = s.OpenEditorAfterCapture;
+        SaveToFolderCheck.IsChecked = s.SaveScreenshotToFolder;
         CopyClipboardCheck.IsChecked = s.CopyScreenshotToClipboard;
 
         VideoPathBox.Text = s.VideoSavePath;
@@ -69,6 +72,12 @@ public partial class SettingsWindow : Window
         VideoTemplateBox.Text = s.VideoFileNameTemplate;
         FfmpegPathBox.Text = s.FfmpegPath;
         VideoCursorCheck.IsChecked = s.CaptureCursorVideo;
+    }
+
+    private void PanelOpacitySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (PanelOpacityText != null)
+            PanelOpacityText.Text = (int)Math.Round(e.NewValue) + "%";
     }
 
     private void ThemeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -132,9 +141,10 @@ public partial class SettingsWindow : Window
         var s = _settings.Current;
         AddHotkeyRow("Скриншот области", "PrintScreen", s.HotkeyRegionScreenshot, 0);
         AddHotkeyRow("Скриншот активного окна", "Alt+PrintScreen", s.HotkeyActiveWindowScreenshot, 1);
-        AddHotkeyRow("Скриншот экрана", "Shift+PrintScreen", s.HotkeyFullScreenshot, 2);
-        AddHotkeyRow("Начать / остановить запись", "Ctrl+PrintScreen", s.HotkeyRecordVideo, 3);
-        AddHotkeyRow("Пауза записи", "Shift+Pause", s.HotkeyPauseVideo, 4);
+        AddHotkeyRow("Скриншот с выбором окна", "Ctrl+Alt+W", s.HotkeyWindowPicker, 2);
+        AddHotkeyRow("Скриншот экрана", "Shift+PrintScreen", s.HotkeyFullScreenshot, 3);
+        AddHotkeyRow("Начать / остановить запись", "Ctrl+PrintScreen", s.HotkeyRecordVideo, 4);
+        AddHotkeyRow("Пауза записи", "Shift+Pause", s.HotkeyPauseVideo, 5);
     }
 
     private void AddHotkeyRow(string title, string hint, string value, int index)
@@ -278,6 +288,7 @@ public partial class SettingsWindow : Window
             s.ShowNotifications = NotificationsCheck.IsChecked == true;
             s.CaptureCursor = CursorCheck.IsChecked == true;
             s.CaptureDelaySeconds = int.TryParse(DelayBox.Text, out var delay) ? Math.Clamp(delay, 0, 30) : 0;
+            s.FloatingPanelIdleOpacity = (int)Math.Round(PanelOpacitySlider.Value);
             s.Theme = ThemeCombo.SelectedIndex == 1 ? "dark" : "light";
 
             s.ScreenshotsPath = string.IsNullOrWhiteSpace(ScreenshotPathBox.Text)
@@ -287,6 +298,7 @@ public partial class SettingsWindow : Window
             s.JpegQuality = (int)Math.Round(QualitySlider.Value);
             s.ScreenshotFileNameTemplate = ScreenshotTemplateBox.Text.Trim();
             s.OpenEditorAfterCapture = OpenEditorCheck.IsChecked == true;
+            s.SaveScreenshotToFolder = SaveToFolderCheck.IsChecked == true;
             s.CopyScreenshotToClipboard = CopyClipboardCheck.IsChecked == true;
 
             s.VideoSavePath = string.IsNullOrWhiteSpace(VideoPathBox.Text)
@@ -302,9 +314,10 @@ public partial class SettingsWindow : Window
 
             s.HotkeyRegionScreenshot = _hotkeyBoxes[0].HotkeyValue;
             s.HotkeyActiveWindowScreenshot = _hotkeyBoxes[1].HotkeyValue;
-            s.HotkeyFullScreenshot = _hotkeyBoxes[2].HotkeyValue;
-            s.HotkeyRecordVideo = _hotkeyBoxes[3].HotkeyValue;
-            s.HotkeyPauseVideo = _hotkeyBoxes[4].HotkeyValue;
+            s.HotkeyWindowPicker = _hotkeyBoxes[2].HotkeyValue;
+            s.HotkeyFullScreenshot = _hotkeyBoxes[3].HotkeyValue;
+            s.HotkeyRecordVideo = _hotkeyBoxes[4].HotkeyValue;
+            s.HotkeyPauseVideo = _hotkeyBoxes[5].HotkeyValue;
 
             Directory.CreateDirectory(s.ScreenshotsPath);
             Directory.CreateDirectory(s.VideoSavePath);

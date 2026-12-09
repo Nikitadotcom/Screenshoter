@@ -31,7 +31,17 @@
     </Window.Resources>
 
     <Grid x:Name="RootGrid" Background="{DynamicResource BgBrush}">
-        <Border x:Name="ImageFrame" Margin="8,20,8,8" Background="{DynamicResource FrameBrush}" BorderBrush="{DynamicResource FrameBorderBrush}" BorderThickness="1.5"
+        <Grid.RowDefinitions>
+            <RowDefinition Height="28" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+
+        <Border x:Name="ImageFrame" Grid.Row="1" Grid.Column="0" Margin="8,4,6,4" Background="{DynamicResource FrameBrush}" BorderBrush="{DynamicResource FrameBorderBrush}" BorderThickness="1.5"
                 CornerRadius="8" Effect="{StaticResource CardShadow}">
         <Viewbox Stretch="Uniform">
             <Grid x:Name="CanvasHost" Background="#05070A">
@@ -47,16 +57,16 @@
         </Viewbox>
         </Border>
 
-        <Border x:Name="WindowDragArea" VerticalAlignment="Top" Height="20" Background="Transparent"
-                MouseLeftButtonDown="WindowDragArea_MouseLeftButtonDown" Cursor="SizeAll"
+        <Border x:Name="WindowDragArea" Grid.Row="0" Grid.ColumnSpan="2" VerticalAlignment="Top" Height="28"
+                Background="Transparent" MouseLeftButtonDown="WindowDragArea_MouseLeftButtonDown" Cursor="SizeAll"
                 ToolTip="Перетащить окно">
             <Border Width="30" Height="3" CornerRadius="1.5" Background="{DynamicResource Muted2Brush}"
                     Opacity="0.55" HorizontalAlignment="Center" VerticalAlignment="Center"
                     IsHitTestVisible="False" />
         </Border>
 
-        <Border x:Name="Toolbar" VerticalAlignment="Bottom" HorizontalAlignment="Right"
-                MaxWidth="{Binding ActualWidth, ElementName=RootGrid}" Margin="8,8,48,8"
+        <Border x:Name="Toolbar" Grid.Row="2" Grid.Column="0"
+                VerticalAlignment="Center" HorizontalAlignment="Center" Margin="8,2,8,8"
                 Background="{DynamicResource GlassBrush}" BorderBrush="{DynamicResource GlassBorderBrush}" BorderThickness="1"
                 CornerRadius="9" Padding="4" Effect="{StaticResource GlassShadow}">
             <WrapPanel HorizontalAlignment="Center">
@@ -139,7 +149,7 @@
                 <Border Width="1" Height="16" Background="{DynamicResource BorderBrush}" Margin="3,0" />
 <Button x:Name="ColorButton" Style="{StaticResource EditorActionButton}" Click="ColorButton_Click"
                             ToolTip="Цвет" AutomationProperties.Name="Цвет">
-                        <Ellipse Width="13" Height="13" Fill="{StaticResource AccentGradient}"
+                        <Ellipse x:Name="ColorIndicator" Width="13" Height="13" Fill="{StaticResource AccentGradient}"
                                  Stroke="White" StrokeThickness="1" />
                     </Button>
                     <Button x:Name="OptionsButton" Style="{StaticResource EditorActionButton}" Click="OptionsButton_Click"
@@ -155,8 +165,9 @@
             </WrapPanel>
         </Border>
 
-        <Border x:Name="ActionBar" VerticalAlignment="Bottom" HorizontalAlignment="Right"
-                Margin="8,8,8,8" Background="{DynamicResource GlassBrush}" BorderBrush="{DynamicResource GlassBorderBrush}" BorderThickness="1"
+        <Border x:Name="ActionBar" Grid.Row="1" Grid.Column="1"
+                VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,4,8,4"
+                Background="{DynamicResource GlassBrush}" BorderBrush="{DynamicResource GlassBorderBrush}" BorderThickness="1"
                 CornerRadius="9" Padding="4" Effect="{StaticResource GlassShadow}">
             <StackPanel>
                     <Button Style="{StaticResource EditorActionButton}" Click="Copy_Click" ToolTip="Копировать (Ctrl+C)"
@@ -186,8 +197,8 @@
             </StackPanel>
         </Border>
 
-        <Button x:Name="CloseButton" Style="{StaticResource RoundIconButton}" Width="30" Height="30"
-                HorizontalAlignment="Right" VerticalAlignment="Top" Margin="8" Background="{DynamicResource GlassBrush}"
+        <Button x:Name="CloseButton" Grid.Row="0" Grid.Column="1" Style="{StaticResource RoundIconButton}" Width="24" Height="24"
+                HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Background="{DynamicResource GlassBrush}"
                 BorderBrush="{DynamicResource GlassBorderBrush}" Click="Close_Click" ToolTip="Закрыть (Esc)"
                 AutomationProperties.Name="Закрыть редактор">
             <Path Data="M 4,4 L 12,12 M 12,4 L 4,12" Stroke="{DynamicResource TextBrush}"

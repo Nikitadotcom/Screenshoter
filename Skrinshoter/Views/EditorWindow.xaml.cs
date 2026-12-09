@@ -600,22 +600,50 @@ public partial class EditorWindow : Window
     {
         try
         {
+            // Меряем панели без ограничения по ширине: тулбар должен остаться
+            // в одну строку, а не переноситься поверх изображения.
+            RootGrid.UpdateLayout();
+            Toolbar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            ActionBar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            var toolbarSize = Toolbar.DesiredSize;
+            var actionSize = ActionBar.DesiredSize;
+            Toolbar.InvalidateMeasure();
+            ActionBar.InvalidateMeasure();
+            RootGrid.UpdateLayout();
+
             var screen = ScreenInfo.GetCursorWorkArea();
             var dpi = VisualTreeHelper.GetDpi(this);
-            var imageWidth = Math.Max(1, _image.PixelWidth / dpi.DpiScaleX);
-            var imageHeight = Math.Max(1, _image.PixelHeight / dpi.DpiScaleY);
-            const double sideFrame = 20;
-            const double topFrame = 32;
-            var maxWidth = Math.Max(1, screen.Width - sideFrame);
-            var maxHeight = Math.Max(1, screen.Height - topFrame);
-            var scale = Math.Min(1.0, Math.Min(maxWidth / imageWidth, maxHeight / imageHeight));
-            var width = Math.Max(320, imageWidth * scale + sideFrame);
-            var height = Math.Max(150, imageHeight * scale + topFrame);
-            var left = screen.Left + (screen.Width - width) / 2;
-            var top = screen.Top + (screen.Height - height) / 2;
+
+            // Отступы и рамки вокруг изображения (в DIP, как в XAML).
+            // DesiredSize панелей уже включает их Margin.
+            const double imageFrameWidth = 8 + 6 + 3;
+            const double imageFrameHeight = 4 + 4 + 3;
+            const double topBar = 28;
+
+            var chromeWidthDip = imageFrameWidth + actionSize.Width;
+            var chromeHeightDip = topBar + imageFrameHeight + toolbarSize.Height;
+            var chromeWidth = chromeWidthDip * dpi.DpiScaleX;
+            var chromeHeight = chromeHeightDip * dpi.DpiScaleY;
+
+            var maxImageWidth = Math.Max(1, screen.Width - chromeWidth);
+            var maxImageHeight = Math.Max(1, screen.Height - chromeHeight);
+            var scale = Math.Min(1.0, Math.Min(maxImageWidth / _image.PixelWidth,
+                maxImageHeight / _image.PixelHeight));
+
+            var widthPx = _image.PixelWidth * scale + chromeWidth;
+            var heightPx = _image.PixelHeight * scale + chromeHeight;
+
+            // Тулбар размещается в колонке изображения: окно не должно быть уже него.
+            var minWidthPx = (toolbarSize.Width + actionSize.Width) * dpi.DpiScaleX;
+            widthPx = Math.Max(widthPx, minWidthPx);
+            widthPx = Math.Min(widthPx, screen.Width);
+            heightPx = Math.Min(heightPx, screen.Height);
+
+            var left = screen.Left + (screen.Width - widthPx) / 2;
+            var top = screen.Top + (screen.Height - heightPx) / 2;
             var hwnd = new WindowInteropHelper(this).Handle;
             SetWindowPos(hwnd, new IntPtr(-1), (int)Math.Round(left), (int)Math.Round(top),
-                (int)Math.Round(width), (int)Math.Round(height), 0x0010 | 0x0040);
+                (int)Math.Round(widthPx), (int)Math.Round(heightPx), 0x0010 | 0x0040);
             Activate();
         }
         catch
@@ -720,6 +748,29 @@ public partial class EditorWindow : Window
 
         if (_customSwatch != null)
             _customSwatch.BorderBrush = paletteMatch ? SwatchOutline : (Brush)FindResource("TextBrush");
+
+        UpdateColorIndicator();
+    }
+
+    /// <summary>
+    /// Кнопка «Цвет» показывает текущий выбранный цвет, чтобы он был виден без
+    /// открытия палитры.
+    /// </summary>
+    private void UpdateColorIndicator()
+    {
+        var fill = new SolidColorBrush(_color);
+        fill.Freeze();
+        ColorIndicator.Fill = fill;
+
+        var stroke = new SolidColorBrush(GetContrastColor(_color));
+        stroke.Freeze();
+        ColorIndicator.Stroke = stroke;
+    }
+
+    private static Color GetContrastColor(Color color)
+    {
+        var luminance = (0.299 * color.R + 0.587 * color.G + 0.114 * color.B) / 255.0;
+        return luminance > 0.6 ? Color.FromRgb(0x1C, 0x1C, 0x1E) : Colors.White;
     }
 
     private void ToolButton_Checked(object sender, RoutedEventArgs e)
@@ -1551,6 +1602,43 @@ public partial class EditorWindow : Window
         }
     }
 
+    /// <summary>
+    /// Вставляет изображение из буфера обмена объектом поверх снимка.
+    /// </summary>
+    private void PasteImage()
+    {
+        var source = ScreenshotSaver.TryGetClipboardImage();
+        if (source == null)
+        {
+            StatusText.Text = "В буфере обмена нет изображения";
+            return;
+        }
+
+        var maxWidth = Math.Max(32, _image.PixelWidth - 16);
+        var maxHeight = Math.Max(32, _image.PixelHeight - 16);
+        var scale = Math.Min(1.0, Math.Min(maxWidth / (double)source.PixelWidth,
+            maxHeight / (double)source.PixelHeight));
+        var width = Math.Max(1, source.PixelWidth * scale);
+        var height = Math.Max(1, source.PixelHeight * scale);
+
+        var image = new System.Windows.Controls.Image
+        {
+            Source = source,
+            Width = width,
+            Height = height,
+            Stretch = Stretch.Fill
+        };
+        Canvas.SetLeft(image, (_image.PixelWidth - width) / 2);
+        Canvas.SetTop(image, (_image.PixelHeight - height) / 2);
+        DrawCanvas.Children.Add(image);
+        DrawCanvas.UpdateLayout();
+        Commit(image);
+        SetTool(EditorTool.Select);
+        SelectElement(image);
+        UpdateSelectionBorder();
+        StatusText.Text = "Изображение вставлено из буфера";
+    }
+
     private void Save_Click(object sender, RoutedEventArgs e) => Save();
 
     private void SaveAs_Click(object sender, RoutedEventArgs e) => SaveAs();
@@ -1720,6 +1808,10 @@ public partial class EditorWindow : Window
                     return;
                 case Key.C:
                     Copy();
+                    e.Handled = true;
+                    return;
+                case Key.V:
+                    PasteImage();
                     e.Handled = true;
                     return;
                 case Key.S:

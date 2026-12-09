@@ -52,6 +52,7 @@ public sealed class TrayService : IDisposable
     private const int CmdOpenScreenshots = 42;
     private const int CmdOpenVideos = 43;
     private const int CmdFloatingPanel = 46;
+    private const int CmdWindowPicker = 47;
     private const int CmdAbout = 44;
     private const int CmdExit = 45;
 
@@ -92,6 +93,7 @@ public sealed class TrayService : IDisposable
 
     public event EventHandler? RegionScreenshotRequested;
     public event EventHandler? ActiveWindowScreenshotRequested;
+    public event EventHandler? WindowPickerScreenshotRequested;
     public event EventHandler? ScreenScreenshotRequested;
     public event EventHandler? RecordAreaRequested;
     public event EventHandler? RecordScreenRequested;
@@ -189,6 +191,7 @@ public sealed class TrayService : IDisposable
 
         Append(menu, MF_STRING, CmdRegion, "Скриншот области");
         Append(menu, MF_STRING, CmdWindow, "Скриншот активного окна");
+        Append(menu, MF_STRING, CmdWindowPicker, "Скриншот с выбором окна");
         Append(menu, MF_STRING, CmdScreen, "Скриншот экрана");
         AppendSeparator(menu);
 
@@ -281,6 +284,9 @@ public sealed class TrayService : IDisposable
                 break;
             case CmdWindow:
                 ActiveWindowScreenshotRequested?.Invoke(this, EventArgs.Empty);
+                break;
+            case CmdWindowPicker:
+                WindowPickerScreenshotRequested?.Invoke(this, EventArgs.Empty);
                 break;
             case CmdScreen:
                 ScreenScreenshotRequested?.Invoke(this, EventArgs.Empty);
