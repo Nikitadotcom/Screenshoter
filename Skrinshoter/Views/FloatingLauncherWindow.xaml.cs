@@ -48,6 +48,7 @@ public partial class FloatingLauncherWindow : Window
     private bool _placed;
     private bool _dragArmed;
     private Point _dragStart;
+    private POINT _dragStartScreen;
 
     private PanelState _state = PanelState.Floating;
     private DockEdge _dockEdge = DockEdge.None;
@@ -261,6 +262,7 @@ public partial class FloatingLauncherWindow : Window
             return;
 
         e.Handled = true;
+        GetCursorPos(out _dragStartScreen);
 
         if (_state != PanelState.Floating)
         {
@@ -273,6 +275,7 @@ public partial class FloatingLauncherWindow : Window
 
         try
         {
+            Activate();
             DragMove();
         }
         catch (InvalidOperationException)
@@ -295,6 +298,8 @@ public partial class FloatingLauncherWindow : Window
         if (FindButton(e.OriginalSource as DependencyObject) != null)
             return;
 
+        GetCursorPos(out _dragStartScreen);
+
         if (_state != PanelState.Floating)
         {
             ArmDockDrag(e);
@@ -313,6 +318,7 @@ public partial class FloatingLauncherWindow : Window
 
         try
         {
+            Activate();
             DragMove();
         }
         catch (InvalidOperationException)
@@ -329,6 +335,8 @@ public partial class FloatingLauncherWindow : Window
     {
         _dragArmed = true;
         _dragStart = e.GetPosition(this);
+        GetCursorPos(out _dragStartScreen);
+        Activate();
         CaptureMouse();
     }
 
@@ -386,32 +394,63 @@ public partial class FloatingLauncherWindow : Window
         if (!GetCursorPos(out var cursor))
             return false;
 
-        var work = ScreenInfo.GetWorkAreaForPoint(cursor.X, cursor.Y);
-        var dpi = VisualTreeHelper.GetDpi(this);
-        var workLeft = work.Left / dpi.DpiScaleX;
-        var workTop = work.Top / dpi.DpiScaleY;
-        var workRight = (work.Left + work.Width) / dpi.DpiScaleX;
-        var workBottom = (work.Top + work.Height) / dpi.DpiScaleY;
-        var cursorX = cursor.X / dpi.DpiScaleX;
-        var cursorY = cursor.Y / dpi.DpiScaleY;
+        var dx = cursor.X - _dragStartScreen.X;
+        var dy = cursor.Y - _dragStartScreen.Y;
 
-        // Прилипаем по положению курсора, а не окна: при перетаскивании
-        // за иконку окно уходит за край экрана раньше курсора.
-        var distances = new[]
+        bool Preferred(DockEdge edge)
         {
-            (Edge: DockEdge.Left, Distance: Math.Abs(cursorX - workLeft)),
-            (Edge: DockEdge.Right, Distance: Math.Abs(workRight - cursorX)),
-            (Edge: DockEdge.Top, Distance: Math.Abs(cursorY - workTop)),
-            (Edge: DockEdge.Bottom, Distance: Math.Abs(workBottom - cursorY))
-        };
+            if (Math.Abs(dx) < 6 && Math.Abs(dy) < 6)
+                return true;
 
-        var nearest = distances.OrderBy(item => item.Distance).First();
-        if (nearest.Distance > DockThreshold)
+            if (Math.Abs(dx) >= Math.Abs(dy))
+                return dx >= 0 ? edge == DockEdge.Right : edge == DockEdge.Left;
+
+            return dy >= 0 ? edge == DockEdge.Bottom : edge == DockEdge.Top;
+        }
+
+        var areas = ScreenInfo.GetWorkAreas();
+        (ScreenArea Work, DockEdge Edge, int Distance)? nearest = null;
+
+        void Consider(ScreenArea area, DockEdge edge, int distance, bool onlyPreferred)
+        {
+            if (distance > DockThreshold || (onlyPreferred && !Preferred(edge)))
+                return;
+
+            if (nearest == null || distance < nearest.Value.Distance)
+                nearest = (area, edge, distance);
+        }
+
+        foreach (var area in areas)
+        {
+            Consider(area, DockEdge.Left, Math.Abs(cursor.X - area.Left), onlyPreferred: true);
+            Consider(area, DockEdge.Right, Math.Abs(area.Right - cursor.X), onlyPreferred: true);
+            Consider(area, DockEdge.Top, Math.Abs(cursor.Y - area.Top), onlyPreferred: true);
+            Consider(area, DockEdge.Bottom, Math.Abs(area.Bottom - cursor.Y), onlyPreferred: true);
+        }
+
+        // Если направление не помогло (например, панель уже стояла у края),
+        // допускаем любой ближайший край.
+        if (nearest == null)
+        {
+            foreach (var area in areas)
+            {
+                Consider(area, DockEdge.Left, Math.Abs(cursor.X - area.Left), onlyPreferred: false);
+                Consider(area, DockEdge.Right, Math.Abs(area.Right - cursor.X), onlyPreferred: false);
+                Consider(area, DockEdge.Top, Math.Abs(cursor.Y - area.Top), onlyPreferred: false);
+                Consider(area, DockEdge.Bottom, Math.Abs(area.Bottom - cursor.Y), onlyPreferred: false);
+            }
+        }
+
+        if (nearest == null)
             return false;
 
-        _dockEdge = nearest.Edge;
-        _dockWorkArea = work;
-        _dockCenter = nearest.Edge is DockEdge.Left or DockEdge.Right ? cursorY : cursorX;
+        _dockEdge = nearest.Value.Edge;
+        _dockWorkArea = nearest.Value.Work;
+
+        var dpi = VisualTreeHelper.GetDpi(this);
+        _dockCenter = _dockEdge is DockEdge.Left or DockEdge.Right
+            ? cursor.Y / dpi.DpiScaleY
+            : cursor.X / dpi.DpiScaleX;
 
         CollapseToTab();
         return true;
