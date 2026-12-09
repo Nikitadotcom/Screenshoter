@@ -37,6 +37,7 @@ public sealed class AppSettings
     public string HotkeyRegionScreenshot { get; set; } = "44";
     public string HotkeyActiveWindowScreenshot { get; set; } = "18,44";
     public string HotkeyFullScreenshot { get; set; } = "16,44";
+    public string HotkeyWindowPicker { get; set; } = "17,18,87";
     public string HotkeyRecordVideo { get; set; } = "17,44";
     public string HotkeyPauseVideo { get; set; } = "16,19";
 
@@ -78,6 +79,7 @@ public sealed class AppSettings
         HotkeyRegionScreenshot ??= "44";
         HotkeyActiveWindowScreenshot ??= "18,44";
         HotkeyFullScreenshot ??= "16,44";
+        HotkeyWindowPicker ??= "17,18,87";
         HotkeyRecordVideo ??= "17,44";
         HotkeyPauseVideo ??= "16,19";
         Theme = string.Equals(Theme, "dark", StringComparison.OrdinalIgnoreCase) ? "dark" : "light";

@@ -33,7 +33,7 @@ public partial class FloatingLauncherWindow : Window
     }
 
     private const uint WdaExcludeFromCapture = 0x00000011;
-    private const double ExpandedWidth = 334;
+    private const double ExpandedWidth = 368;
     private const double ExpandedHeight = 54;
     private const double CollapsedSize = 50;
     private const double DockThreshold = 30;
@@ -90,6 +90,7 @@ public partial class FloatingLauncherWindow : Window
 
     public event EventHandler? RegionScreenshotRequested;
     public event EventHandler? WindowScreenshotRequested;
+    public event EventHandler? WindowPickerRequested;
     public event EventHandler? ScreenScreenshotRequested;
     public event EventHandler? EditorRequested;
     public event EventHandler? RecordAreaRequested;
@@ -616,6 +617,9 @@ public partial class FloatingLauncherWindow : Window
 
     private void Window_Click(object sender, RoutedEventArgs e) =>
         WindowScreenshotRequested?.Invoke(this, EventArgs.Empty);
+
+    private void WindowPicker_Click(object sender, RoutedEventArgs e) =>
+        WindowPickerRequested?.Invoke(this, EventArgs.Empty);
 
     private void Screen_Click(object sender, RoutedEventArgs e) =>
         ScreenScreenshotRequested?.Invoke(this, EventArgs.Empty);
