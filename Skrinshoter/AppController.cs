@@ -123,6 +123,7 @@ public sealed class AppController : IDisposable
         ThemeService.Apply(s.Theme);
         _tray.NotificationsEnabled = s.ShowNotifications;
         AutostartService.Apply(s.AutostartOn);
+        _floatingWindow?.SetIdleOpacity(s.FloatingPanelIdleOpacity);
         _tray.UpdateQualityChecks(s.ScreenshotFormat, s.JpegQuality, s.VideoQuality);
 
         var failures = RegisterHotkeys();
@@ -542,6 +543,7 @@ public sealed class AppController : IDisposable
         }
 
         var panel = Track(new FloatingLauncherWindow());
+        panel.SetIdleOpacity(_settings.Current.FloatingPanelIdleOpacity);
         panel.RegionScreenshotRequested += (_, _) => OnUi(() => _ = MakeRegionScreenshotAsync(fromTray: true));
         panel.WindowScreenshotRequested += (_, _) => OnUi(() => _ = MakeWindowScreenshotAsync(fromTray: true));
         panel.ScreenScreenshotRequested += (_, _) => OnUi(() => _ = MakeFullScreenScreenshotAsync(fromTray: true));

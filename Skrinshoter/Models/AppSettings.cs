@@ -17,6 +17,7 @@ public sealed class AppSettings
     public bool OpenEditorAfterCapture { get; set; } = true;
     public bool SaveScreenshotToFolder { get; set; }
     public int CaptureDelaySeconds { get; set; }
+    public int FloatingPanelIdleOpacity { get; set; } = 20;
 
     public string ScreenshotsPath { get; set; } = DefaultScreenshotsPath();
     public string ScreenshotFormat { get; set; } = "jpg";
@@ -60,6 +61,7 @@ public sealed class AppSettings
 
         JpegQuality = Math.Clamp(JpegQuality <= 0 ? 80 : JpegQuality, 30, 100);
         CaptureDelaySeconds = Math.Clamp(CaptureDelaySeconds, 0, 30);
+        FloatingPanelIdleOpacity = Math.Clamp(FloatingPanelIdleOpacity <= 0 ? 20 : FloatingPanelIdleOpacity, 10, 100);
         VideoFps = Math.Clamp(VideoFps <= 0 ? 30 : VideoFps, 5, 60);
         if (!QualityPresets.Videos.Any(preset => preset.Name == VideoQuality))
             VideoQuality = "Среднее";

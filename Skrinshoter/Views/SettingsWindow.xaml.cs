@@ -51,6 +51,8 @@ public partial class SettingsWindow : Window
         NotificationsCheck.IsChecked = s.ShowNotifications;
         CursorCheck.IsChecked = s.CaptureCursor;
         DelayBox.Text = s.CaptureDelaySeconds.ToString();
+        PanelOpacitySlider.Value = s.FloatingPanelIdleOpacity;
+        PanelOpacityText.Text = s.FloatingPanelIdleOpacity + "%";
         ThemeCombo.SelectedIndex = s.Theme == "dark" ? 1 : 0;
 
         ScreenshotPathBox.Text = s.ScreenshotsPath;
@@ -70,6 +72,12 @@ public partial class SettingsWindow : Window
         VideoTemplateBox.Text = s.VideoFileNameTemplate;
         FfmpegPathBox.Text = s.FfmpegPath;
         VideoCursorCheck.IsChecked = s.CaptureCursorVideo;
+    }
+
+    private void PanelOpacitySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (PanelOpacityText != null)
+            PanelOpacityText.Text = (int)Math.Round(e.NewValue) + "%";
     }
 
     private void ThemeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -279,6 +287,7 @@ public partial class SettingsWindow : Window
             s.ShowNotifications = NotificationsCheck.IsChecked == true;
             s.CaptureCursor = CursorCheck.IsChecked == true;
             s.CaptureDelaySeconds = int.TryParse(DelayBox.Text, out var delay) ? Math.Clamp(delay, 0, 30) : 0;
+            s.FloatingPanelIdleOpacity = (int)Math.Round(PanelOpacitySlider.Value);
             s.Theme = ThemeCombo.SelectedIndex == 1 ? "dark" : "light";
 
             s.ScreenshotsPath = string.IsNullOrWhiteSpace(ScreenshotPathBox.Text)
