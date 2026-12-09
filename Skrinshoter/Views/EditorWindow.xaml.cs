@@ -720,6 +720,29 @@ public partial class EditorWindow : Window
 
         if (_customSwatch != null)
             _customSwatch.BorderBrush = paletteMatch ? SwatchOutline : (Brush)FindResource("TextBrush");
+
+        UpdateColorIndicator();
+    }
+
+    /// <summary>
+    /// Кнопка «Цвет» показывает текущий выбранный цвет, чтобы он был виден без
+    /// открытия палитры.
+    /// </summary>
+    private void UpdateColorIndicator()
+    {
+        var fill = new SolidColorBrush(_color);
+        fill.Freeze();
+        ColorIndicator.Fill = fill;
+
+        var stroke = new SolidColorBrush(GetContrastColor(_color));
+        stroke.Freeze();
+        ColorIndicator.Stroke = stroke;
+    }
+
+    private static Color GetContrastColor(Color color)
+    {
+        var luminance = (0.299 * color.R + 0.587 * color.G + 0.114 * color.B) / 255.0;
+        return luminance > 0.6 ? Color.FromRgb(0x1C, 0x1C, 0x1E) : Colors.White;
     }
 
     private void ToolButton_Checked(object sender, RoutedEventArgs e)
