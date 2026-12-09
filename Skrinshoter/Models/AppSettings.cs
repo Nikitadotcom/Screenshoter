@@ -15,6 +15,7 @@ public sealed class AppSettings
     public bool ShowNotifications { get; set; } = true;
     public bool CopyScreenshotToClipboard { get; set; } = true;
     public bool OpenEditorAfterCapture { get; set; } = true;
+    public bool SaveScreenshotToFolder { get; set; }
     public int CaptureDelaySeconds { get; set; }
 
     public string ScreenshotsPath { get; set; } = DefaultScreenshotsPath();

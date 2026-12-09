@@ -287,23 +287,49 @@ public sealed class AppController : IDisposable
 
     private void HandleScreenshot(System.Windows.Media.Imaging.BitmapSource image)
     {
-        if (_settings.Current.OpenEditorAfterCapture)
+        var settings = _settings.Current;
+        string? savedPath = null;
+        var copied = false;
+
+        if (settings.SaveScreenshotToFolder)
         {
-            var editor = Track(new EditorWindow(image, _settings.Current));
+            try
+            {
+                savedPath = ScreenshotSaver.Save(image, settings);
+            }
+            catch (Exception ex)
+            {
+                ReportError("Не удалось сохранить скриншот", ex);
+            }
+        }
+
+        if (settings.CopyScreenshotToClipboard)
+            copied = ScreenshotSaver.TryCopyToClipboard(image);
+
+        if (settings.OpenEditorAfterCapture)
+        {
+            var editor = Track(new EditorWindow(image, settings));
             editor.Show();
             editor.Activate();
             return;
         }
 
-        var path = ScreenshotSaver.Save(image, _settings.Current);
-        var copied = _settings.Current.CopyScreenshotToClipboard && ScreenshotSaver.TryCopyToClipboard(image);
-        if (_settings.Current.PlaySound)
+        if (settings.PlaySound)
             SystemSounds.Asterisk.Play();
 
+        var details = new List<string>();
+        if (savedPath != null)
+            details.Add(Path.GetFileName(savedPath));
+        if (copied)
+            details.Add("скопировано в буфер");
+
+        if (details.Count == 0)
+            return;
+
         _tray.Notify(
-            "Скриншот сохранён",
-            Path.GetFileName(path) + (copied ? " · скопировано в буфер" : string.Empty),
-            () => ScreenshotSaver.OpenFile(path));
+            savedPath != null ? "Скриншот сохранён" : "Скриншот скопирован",
+            string.Join(" · ", details),
+            savedPath != null ? () => ScreenshotSaver.OpenFile(savedPath) : null);
     }
 
     public async Task ToggleRecordingAsync(bool fullScreen, bool fromTray)

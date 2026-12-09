@@ -215,8 +215,12 @@
                                     <TextBlock Style="{StaticResource SectionTitle}" Text="После снимка" />
                                     <CheckBox x:Name="OpenEditorCheck" Style="{StaticResource DarkCheckBox}"
                                               Content="Открывать редактор" Margin="0,0,0,14" />
+                                    <CheckBox x:Name="SaveToFolderCheck" Style="{StaticResource DarkCheckBox}"
+                                              Content="Сохранять в папку для скриншотов" Margin="0,0,0,14" />
                                     <CheckBox x:Name="CopyClipboardCheck" Style="{StaticResource DarkCheckBox}"
-                                              Content="Копировать в буфер обмена (если редактор не открывается)" />
+                                              Content="Копировать в буфер обмена" />
+                                    <TextBlock Style="{StaticResource SectionHint}" Margin="0,10,0,0"
+                                               Text="Можно выбрать несколько пунктов. Действие применяется ко всем типам снимков." />
                                 </StackPanel>
                             </Border>
                         </StackPanel>

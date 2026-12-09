@@ -59,6 +59,7 @@ public partial class SettingsWindow : Window
         QualityText.Text = s.JpegQuality.ToString();
         ScreenshotTemplateBox.Text = s.ScreenshotFileNameTemplate;
         OpenEditorCheck.IsChecked = s.OpenEditorAfterCapture;
+        SaveToFolderCheck.IsChecked = s.SaveScreenshotToFolder;
         CopyClipboardCheck.IsChecked = s.CopyScreenshotToClipboard;
 
         VideoPathBox.Text = s.VideoSavePath;
@@ -287,6 +288,7 @@ public partial class SettingsWindow : Window
             s.JpegQuality = (int)Math.Round(QualitySlider.Value);
             s.ScreenshotFileNameTemplate = ScreenshotTemplateBox.Text.Trim();
             s.OpenEditorAfterCapture = OpenEditorCheck.IsChecked == true;
+            s.SaveScreenshotToFolder = SaveToFolderCheck.IsChecked == true;
             s.CopyScreenshotToClipboard = CopyClipboardCheck.IsChecked == true;
 
             s.VideoSavePath = string.IsNullOrWhiteSpace(VideoPathBox.Text)
