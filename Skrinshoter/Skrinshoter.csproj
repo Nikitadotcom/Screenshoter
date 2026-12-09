@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <AssemblyName>Skrinshoter</AssemblyName>
+    <RootNamespace>SkrinshoterClone</RootNamespace>
+    <Version>1.1.0</Version>
+    <FileVersion>1.1.0.0</FileVersion>
+    <AssemblyTitle>Скриншотер</AssemblyTitle>
+    <Product>Скриншотер</Product>
+    <Description>Скриншотер — скриншоты, запись экрана и монтаж</Description>
+    <Company>Local</Company>
+    <SatelliteResourceLanguages>ru;en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\app.ico" />
+  </ItemGroup>
+
+  <Target Name="RenameAppHostToCyrillic" AfterTargets="Publish">
+    <Copy SourceFiles="$(PublishDir)Skrinshoter.exe" DestinationFiles="$(PublishDir)Скриншотер.exe" />
+    <Delete Files="$(PublishDir)Skrinshoter.exe" />
+  </Target>
+
+</Project>
