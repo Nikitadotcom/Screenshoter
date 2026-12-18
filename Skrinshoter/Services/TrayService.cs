@@ -53,6 +53,7 @@ public sealed class TrayService : IDisposable
     private const int CmdOpenVideos = 43;
     private const int CmdFloatingPanel = 46;
     private const int CmdWindowPicker = 47;
+    private const int CmdOpenImage = 48;
     private const int CmdAbout = 44;
     private const int CmdExit = 45;
 
@@ -104,6 +105,7 @@ public sealed class TrayService : IDisposable
     public event EventHandler<string>? VideoQualityRequested;
     public event EventHandler? ScreenshotQualitySettingsRequested;
     public event EventHandler? VideoQualitySettingsRequested;
+    public event EventHandler? OpenImageInEditorRequested;
     public event EventHandler? FloatingPanelRequested;
     public event EventHandler? SettingsRequested;
     public event EventHandler? HotkeysSettingsRequested;
@@ -193,6 +195,7 @@ public sealed class TrayService : IDisposable
         Append(menu, MF_STRING, CmdWindow, "Скриншот активного окна");
         Append(menu, MF_STRING, CmdWindowPicker, "Скриншот с выбором окна");
         Append(menu, MF_STRING, CmdScreen, "Скриншот экрана");
+        Append(menu, MF_STRING, CmdOpenImage, "Открыть изображение в редакторе…");
         AppendSeparator(menu);
 
         Append(menu, MF_STRING, CmdRecordArea, _recording ? "Остановить запись" : "Записать видео области");
@@ -287,6 +290,9 @@ public sealed class TrayService : IDisposable
                 break;
             case CmdWindowPicker:
                 WindowPickerScreenshotRequested?.Invoke(this, EventArgs.Empty);
+                break;
+            case CmdOpenImage:
+                OpenImageInEditorRequested?.Invoke(this, EventArgs.Empty);
                 break;
             case CmdScreen:
                 ScreenScreenshotRequested?.Invoke(this, EventArgs.Empty);

@@ -82,7 +82,8 @@ public partial class EditorWindow : Window
 
     private BitmapSource _image;
     private readonly AppSettings _settings;
-    private readonly Drawing.Bitmap _sourceBitmap;
+    private Drawing.Bitmap _sourceBitmap;
+    private EditableFrameLayer? _frameLayer;
     private readonly Stack<IEditorAction> _undo = new();
     private readonly Stack<IEditorAction> _redo = new();
     private readonly List<ToggleButton> _toolButtons = new();
@@ -150,19 +151,39 @@ public partial class EditorWindow : Window
     public EditorWindow(BitmapSource image, AppSettings settings)
     {
         InitializeComponent();
-        _image = image;
         _settings = settings;
-        _sourceBitmap = ToDrawingBitmap(image);
 
-        BaseImage.Source = image;
-        CanvasHost.Width = image.PixelWidth;
-        CanvasHost.Height = image.PixelHeight;
-        DrawCanvas.Width = image.PixelWidth;
-        DrawCanvas.Height = image.PixelHeight;
-        SelectionLayer.Width = image.PixelWidth;
-        SelectionLayer.Height = image.PixelHeight;
-        TextLayer.Width = image.PixelWidth;
-        TextLayer.Height = image.PixelHeight;
+        var restoredObjects = new List<EditableObjectData>();
+        var decoded = EditableFrameCodec.Decode(image);
+        if (decoded != null && decoded.Objects.Count > 0)
+        {
+            restoredObjects.AddRange(decoded.Objects);
+            _image = decoded.BaseImage;
+        }
+        else
+        {
+            _image = image;
+        }
+
+        _sourceBitmap = ToDrawingBitmap(_image);
+
+        BaseImage.Source = _image;
+        CanvasHost.Width = _image.PixelWidth;
+        CanvasHost.Height = _image.PixelHeight;
+        DrawCanvas.Width = _image.PixelWidth;
+        DrawCanvas.Height = _image.PixelHeight;
+        SelectionLayer.Width = _image.PixelWidth;
+        SelectionLayer.Height = _image.PixelHeight;
+        TextLayer.Width = _image.PixelWidth;
+        TextLayer.Height = _image.PixelHeight;
+
+        _frameLayer = new EditableFrameLayer
+        {
+            Width = _image.PixelWidth,
+            Height = _image.PixelHeight,
+            IsHitTestVisible = false
+        };
+        CanvasHost.Children.Insert(1, _frameLayer);
 
         _selectionBorder = new Rectangle
         {
@@ -201,6 +222,13 @@ public partial class EditorWindow : Window
         SetTool(EditorTool.Pen);
         UpdateUndoButtons();
         UpdateStatus();
+
+        if (restoredObjects.Count > 0)
+        {
+            RestoreObjects(restoredObjects);
+            RefreshEditableFrames();
+        }
+
         Closing += (_, _) =>
         {
             try
@@ -772,6 +800,7 @@ public partial class EditorWindow : Window
         _redo.Clear();
         ClearSelection();
         UpdateUndoButtons();
+        RefreshEditableFrames();
     }
 
     private void PlaceWithinScreen()
@@ -1026,6 +1055,8 @@ public partial class EditorWindow : Window
             SyncToolbarFromElement(element);
             UpdateSelectionBorder();
         }
+
+        RefreshEditableFrames();
     }
 
     private void ApplyInfo(UIElement element, ElementInfo info)
@@ -1182,6 +1213,245 @@ public partial class EditorWindow : Window
         }
 
         UpdateStatus();
+    }
+
+    private void RestoreObjects(IReadOnlyList<EditableObjectData> objects)
+    {
+        foreach (var data in objects)
+        {
+            var brush = new SolidColorBrush(data.Color);
+            brush.Freeze();
+
+            UIElement? element = null;
+            ElementInfo? info = null;
+
+            switch (data.Kind)
+            {
+                case EditableObjectKind.Line:
+                    element = new Line
+                    {
+                        X1 = data.Start.X,
+                        Y1 = data.Start.Y,
+                        X2 = data.End.X,
+                        Y2 = data.End.Y,
+                        Stroke = brush,
+                        StrokeThickness = data.Thickness,
+                        StrokeStartLineCap = PenLineCap.Round,
+                        StrokeEndLineCap = PenLineCap.Round
+                    };
+                    info = new ElementInfo
+                    {
+                        Kind = ElementKind.Line,
+                        Color = data.Color,
+                        Thickness = data.Thickness,
+                        FontSize = data.FontSize,
+                        ArrowSize = data.ArrowSize,
+                        Start = data.Start,
+                        End = data.End
+                    };
+                    break;
+
+                case EditableObjectKind.Arrow:
+                    info = new ElementInfo
+                    {
+                        Kind = ElementKind.Arrow,
+                        Color = data.Color,
+                        Thickness = data.Thickness,
+                        FontSize = data.FontSize,
+                        ArrowSize = data.ArrowSize,
+                        Start = data.Start,
+                        End = data.End
+                    };
+                    element = CreateArrow(info);
+                    break;
+
+                case EditableObjectKind.Rectangle:
+                case EditableObjectKind.Ellipse:
+                {
+                    var inset = Math.Max(0, data.Thickness / 2.0);
+                    Shape shape = data.Kind == EditableObjectKind.Rectangle
+                        ? new Rectangle()
+                        : new Ellipse();
+                    shape.Stroke = brush;
+                    shape.StrokeThickness = data.Thickness;
+                    shape.Fill = Brushes.Transparent;
+                    shape.Width = Math.Max(1, data.Bounds.Width - inset * 2);
+                    shape.Height = Math.Max(1, data.Bounds.Height - inset * 2);
+                    Canvas.SetLeft(shape, data.Bounds.X + inset);
+                    Canvas.SetTop(shape, data.Bounds.Y + inset);
+                    info = new ElementInfo
+                    {
+                        Kind = data.Kind == EditableObjectKind.Rectangle
+                            ? ElementKind.Rectangle
+                            : ElementKind.Ellipse,
+                        Color = data.Color,
+                        Thickness = data.Thickness,
+                        FontSize = data.FontSize,
+                        ArrowSize = data.ArrowSize
+                    };
+                    element = shape;
+                    break;
+                }
+
+                case EditableObjectKind.Text:
+                {
+                    var text = new TextBlock
+                    {
+                        Text = data.Text,
+                        FontFamily = new FontFamily("Segoe UI"),
+                        FontSize = data.FontSize,
+                        Foreground = brush,
+                        TextWrapping = TextWrapping.Wrap,
+                        Width = Math.Max(1, data.Bounds.Width)
+                    };
+                    Canvas.SetLeft(text, data.Bounds.X);
+                    Canvas.SetTop(text, data.Bounds.Y);
+                    info = new ElementInfo
+                    {
+                        Kind = ElementKind.Text,
+                        Color = data.Color,
+                        Thickness = data.Thickness,
+                        FontSize = data.FontSize,
+                        ArrowSize = data.ArrowSize
+                    };
+                    element = text;
+                    break;
+                }
+
+                case EditableObjectKind.Number:
+                {
+                    var width = Math.Max(1, data.Bounds.Width);
+                    var height = Math.Max(1, data.Bounds.Height);
+                    var diameter = Math.Min(width, height);
+                    var grid = new Grid { Width = width, Height = height };
+                    grid.Children.Add(new Ellipse
+                    {
+                        Fill = brush,
+                        Stroke = Brushes.White,
+                        StrokeThickness = Math.Max(1.5, diameter * 0.05)
+                    });
+                    grid.Children.Add(new TextBlock
+                    {
+                        Text = data.Text,
+                        Foreground = Brushes.White,
+                        FontSize = Math.Max(8, diameter * 0.46),
+                        FontWeight = FontWeights.Bold,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                    Canvas.SetLeft(grid, data.Bounds.X);
+                    Canvas.SetTop(grid, data.Bounds.Y);
+                    info = new ElementInfo
+                    {
+                        Kind = ElementKind.Number,
+                        Color = data.Color,
+                        Thickness = data.Thickness,
+                        FontSize = data.FontSize,
+                        ArrowSize = data.ArrowSize
+                    };
+                    element = grid;
+                    break;
+                }
+            }
+
+            if (element != null && info != null)
+            {
+                DrawCanvas.Children.Add(element);
+                _elementInfo[element] = info;
+            }
+        }
+
+        _undo.Clear();
+        _redo.Clear();
+        UpdateUndoButtons();
+        DrawCanvas.UpdateLayout();
+    }
+
+    private EditableObjectData? CreateEditableObjectData(UIElement element, ElementInfo info)
+    {
+        EditableObjectKind kind;
+        switch (info.Kind)
+        {
+            case ElementKind.Line:
+                kind = EditableObjectKind.Line;
+                break;
+            case ElementKind.Arrow:
+                kind = EditableObjectKind.Arrow;
+                break;
+            case ElementKind.Rectangle:
+                kind = EditableObjectKind.Rectangle;
+                break;
+            case ElementKind.Ellipse:
+                kind = EditableObjectKind.Ellipse;
+                break;
+            case ElementKind.Text:
+                kind = EditableObjectKind.Text;
+                break;
+            case ElementKind.Number:
+                kind = EditableObjectKind.Number;
+                break;
+            default:
+                return null;
+        }
+
+        var bounds = GetElementBounds(element);
+        if (bounds.IsEmpty || bounds.Width < 0.5 || bounds.Height < 0.5)
+            return null;
+
+        var data = new EditableObjectData
+        {
+            Kind = kind,
+            Color = info.Color,
+            Thickness = info.Thickness,
+            ArrowSize = info.ArrowSize,
+            FontSize = info.FontSize,
+            Bounds = bounds
+        };
+
+        if (info.Kind is ElementKind.Line or ElementKind.Arrow)
+        {
+            var transform = element.TransformToAncestor(DrawCanvas);
+            data.Start = transform.Transform(info.Start);
+            data.End = transform.Transform(info.End);
+        }
+        else if (info.Kind == ElementKind.Text && element is TextBlock textBlock)
+        {
+            data.Text = textBlock.Text;
+        }
+        else if (info.Kind == ElementKind.Number && element is Grid grid)
+        {
+            data.Text = grid.Children.OfType<TextBlock>().FirstOrDefault()?.Text ?? string.Empty;
+        }
+
+        return data;
+    }
+
+    private IReadOnlyList<EditableFrameVisual> BuildCurrentFrames()
+    {
+        if (!_settings.EmbedEditableFrames)
+            return Array.Empty<EditableFrameVisual>();
+
+        var list = new List<EditableObjectData>();
+        foreach (var child in DrawCanvas.Children)
+        {
+            if (child is UIElement element && _elementInfo.TryGetValue(element, out var info))
+            {
+                var data = CreateEditableObjectData(element, info);
+                if (data != null)
+                    list.Add(data);
+            }
+        }
+
+        return EditableFrameCodec.BuildFrames(list);
+    }
+
+    private void RefreshEditableFrames()
+    {
+        if (_frameLayer == null)
+            return;
+
+        DrawCanvas.UpdateLayout();
+        _frameLayer.SetFrames(BuildCurrentFrames());
     }
 
     private void ToolButton_Checked(object sender, RoutedEventArgs e)
@@ -1708,6 +1978,7 @@ public partial class EditorWindow : Window
             _selectionBorder.Height = Math.Max(2, rect.Height + 4);
             _selectionBorder.Visibility = Visibility.Visible;
             UpdateSelectionOverlay(rect);
+            RefreshEditableFrames();
         }
         catch (Exception ex)
         {
@@ -1846,6 +2117,7 @@ public partial class EditorWindow : Window
         _undo.Push(new AddElementAction(this, element));
         _redo.Clear();
         UpdateUndoButtons();
+        RefreshEditableFrames();
     }
 
     private void Undo_Click(object sender, RoutedEventArgs e) => Undo();
@@ -1863,6 +2135,7 @@ public partial class EditorWindow : Window
         action.Undo();
         _redo.Push(action);
         UpdateUndoButtons();
+        RefreshEditableFrames();
     }
 
     private void Redo()
@@ -1874,6 +2147,7 @@ public partial class EditorWindow : Window
         action.Redo();
         _undo.Push(action);
         UpdateUndoButtons();
+        RefreshEditableFrames();
     }
 
     private void TextLayer_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -2025,11 +2299,14 @@ public partial class EditorWindow : Window
         var height = _image.PixelHeight;
         var background = DrawCanvas.Background;
         DrawCanvas.Background = null;
+        var frames = BuildCurrentFrames();
         var visual = new DrawingVisual();
         try
         {
             using var dc = visual.RenderOpen();
             dc.DrawImage(_image, new Rect(0, 0, width, height));
+            if (frames.Count > 0)
+                EditableFrameCodec.DrawFrames(dc, frames);
             var brush = new VisualBrush(DrawCanvas)
             {
                 Stretch = Stretch.None,

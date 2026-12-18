@@ -61,6 +61,7 @@ public sealed class AppController : IDisposable
         _tray.ActiveWindowScreenshotRequested += (_, _) => OnUi(() => _ = MakeWindowScreenshotAsync(fromTray: true));
         _tray.WindowPickerScreenshotRequested += (_, _) => OnUi(() => _ = MakeWindowPickerScreenshotAsync(fromTray: true));
         _tray.ScreenScreenshotRequested += (_, _) => OnUi(() => _ = MakeFullScreenScreenshotAsync(fromTray: true));
+        _tray.OpenImageInEditorRequested += (_, _) => OnUi(() => OpenImageInEditor());
         _tray.RecordAreaRequested += (_, _) => OnUi(() => _ = ToggleRecordingAsync(fullScreen: false, fromTray: true));
         _tray.RecordScreenRequested += (_, _) => OnUi(() => _ = ToggleRecordingAsync(fullScreen: true, fromTray: true));
         _tray.PauseRecordingRequested += (_, _) => OnUi(() => _ = TogglePauseAsync());
@@ -328,6 +329,42 @@ public sealed class AppController : IDisposable
         var seconds = _settings.Current.CaptureDelaySeconds;
         if (seconds > 0)
             await Task.Delay(TimeSpan.FromSeconds(seconds));
+    }
+
+    public void OpenImageInEditor(string? path = null)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            var dialog = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Открыть изображение в редакторе",
+                Filter = "Изображения (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp|Все файлы (*.*)|*.*"
+            };
+            if (dialog.ShowDialog() != true)
+                return;
+            path = dialog.FileName;
+        }
+
+        if (!File.Exists(path))
+            return;
+
+        try
+        {
+            var bitmap = new System.Windows.Media.Imaging.BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+            bitmap.UriSource = new Uri(path);
+            bitmap.EndInit();
+            bitmap.Freeze();
+
+            var editor = Track(new EditorWindow(bitmap, _settings.Current));
+            editor.Show();
+            editor.Activate();
+        }
+        catch (Exception ex)
+        {
+            ReportError("Не удалось открыть изображение", ex);
+        }
     }
 
     private void OpenEditorFromClipboard()

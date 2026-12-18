@@ -16,6 +16,7 @@ public sealed class AppSettings
     public bool CopyScreenshotToClipboard { get; set; } = true;
     public bool OpenEditorAfterCapture { get; set; } = true;
     public bool SaveScreenshotToFolder { get; set; }
+    public bool EmbedEditableFrames { get; set; } = true;
     public int CaptureDelaySeconds { get; set; }
     public int FloatingPanelIdleOpacity { get; set; } = 20;
 
