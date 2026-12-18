@@ -761,6 +761,8 @@ public static class EditableFrameCodec
         // Pass 1: номера (заполненный круг с пиксельной цифрой).
         foreach (var colorIndex in ColorOrder)
         {
+            if (colorIndex is 1 or 8)
+                continue;
             var strictMask = colorMasks.Masks[colorIndex];
             Mat? looseMask = null;
             Mat? dilated = null;
@@ -800,6 +802,11 @@ public static class EditableFrameCodec
                     var numComp = BuildComponent(labels, looseMask ?? strictMask, label, bx, by, bw, bh);
                     if (numComp.Pixels.Count < 20)
                         continue;
+                    var numStrict = looseMask != null
+                        ? BuildComponent(labels, strictMask, label, bx, by, bw, bh)
+                        : numComp;
+                    if (numStrict.Pixels.Count < Math.Max(8, numComp.Pixels.Count * 0.12))
+                        continue;
                     var numW = numComp.MaxX - numComp.MinX + 1;
                     var numH = numComp.MaxY - numComp.MinY + 1;
                     var aspect = numW / (double)Math.Max(1, numH);
@@ -809,7 +816,7 @@ public static class EditableFrameCodec
                     if (CountOccupiedCorners(numComp, numW, numH) > 1 || !IsRoundComponent(numComp))
                         continue;
 
-                    var color = ResolveColor(bgrBytes, width, numComp, colorIndex);
+                    var color = ResolveColor(bgrBytes, width, numStrict, colorIndex);
                     var number = DecodeNumber(numComp, color, numW, numH, 3.0, bgrBytes, grayBytes,
                         width, height);
                     if (number == null)
@@ -873,6 +880,8 @@ public static class EditableFrameCodec
         // Pass 3: геометрические фигуры, линии и стрелки.
         foreach (var colorIndex in ColorOrder)
         {
+            if (colorIndex is 1 or 8)
+                continue;
             var strictMask = colorMasks.Masks[colorIndex];
             Mat? looseMask = null;
             Mat? dilated = null;
@@ -1333,14 +1342,14 @@ public static class EditableFrameCodec
         {
             case EditableObjectKind.Line:
             case EditableObjectKind.Arrow:
-                return (data.End - data.Start).Length >= Math.Max(10, module * 7.0);
+                return (data.End - data.Start).Length >= Math.Max(28, module * 7.0);
             case EditableObjectKind.Rectangle:
             case EditableObjectKind.Ellipse:
-                return data.Bounds.Width >= Math.Max(12, module * 1.8) &&
-                       data.Bounds.Height >= Math.Max(12, module * 1.8);
+                return data.Bounds.Width >= Math.Max(16, module * 1.8) &&
+                       data.Bounds.Height >= Math.Max(16, module * 1.8);
             case EditableObjectKind.Number:
-                return data.Bounds.Width >= Math.Max(10, module * 3.0) &&
-                       data.Bounds.Height >= Math.Max(10, module * 3.0);
+                return data.Bounds.Width >= Math.Max(14, module * 3.0) &&
+                       data.Bounds.Height >= Math.Max(14, module * 3.0);
             default:
                 return true;
         }
