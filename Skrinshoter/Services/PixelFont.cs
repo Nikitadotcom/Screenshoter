@@ -14,10 +14,10 @@ namespace SkrinshoterClone.Services;
 /// </summary>
 public static class PixelFont
 {
-    public const int GlyphCols = 5;
-    public const int GlyphRows = 8;
-    public const int AdvanceCols = 6;
-    public const int LineRows = 9;
+    public const int GlyphCols = 7;
+    public const int GlyphRows = 10;
+    public const int AdvanceCols = 8;
+    public const int LineRows = 11;
     public const int SampleSize = 8;
 
     private const string Charset =
@@ -29,9 +29,9 @@ public static class PixelFont
         ".,!?;:-–—()[]{}\"'«»/\\|_+=*%#@&<>^~`$№";
 
     private static readonly ConcurrentDictionary<char, bool[]> Cache = new();
-    private static readonly Lazy<Dictionary<ulong, char>> TemplateMap = new(BuildTemplateMap);
-    private static readonly Lazy<List<(ulong Pattern, char Char)>> TemplateList = new(BuildTemplateList);
-    private static readonly Lazy<Dictionary<char, ulong>> PatternMap = new(BuildPatternMap);
+    private static readonly Lazy<Dictionary<UInt128, char>> TemplateMap = new(BuildTemplateMap);
+    private static readonly Lazy<List<(UInt128 Pattern, char Char)>> TemplateList = new(BuildTemplateList);
+    private static readonly Lazy<Dictionary<char, UInt128>> PatternMap = new(BuildPatternMap);
     private static readonly Lazy<HashSet<char>> KnownChars = new(() => new HashSet<char>(Charset));
 
     public static int CellSize(double fontSize)
@@ -57,18 +57,19 @@ public static class PixelFont
 
     public static bool IsSupported(char c) => c == ' ' || c == '\t' || KnownChars.Value.Contains(c);
 
-    public static IReadOnlyDictionary<ulong, char> Templates => TemplateMap.Value;
+    public static IReadOnlyDictionary<UInt128, char> Templates => TemplateMap.Value;
 
-    public static bool TryGetChar(ulong pattern, out char c) =>
+    public static bool TryGetChar(UInt128 pattern, out char c) =>
         TemplateMap.Value.TryGetValue(pattern, out c);
 
-    public static bool TryFindNearest(ulong pattern, int maxDistance, out char c)
+    public static bool TryFindNearest(UInt128 pattern, int maxDistance, out char c)
     {
         c = '\0';
         var bestDistance = int.MaxValue;
         foreach (var (candidate, candidateChar) in TemplateList.Value)
         {
-            var dist = System.Numerics.BitOperations.PopCount(pattern ^ candidate);
+            var diff = pattern ^ candidate;
+            var dist = System.Numerics.BitOperations.PopCount((ulong)diff) + System.Numerics.BitOperations.PopCount((ulong)(diff >> 64));
             if (dist < bestDistance)
             {
                 bestDistance = dist;
@@ -79,7 +80,7 @@ public static class PixelFont
         return bestDistance <= maxDistance;
     }
 
-    public static bool TryGetPattern(char c, out ulong pattern) =>
+    public static bool TryGetPattern(char c, out UInt128 pattern) =>
         PatternMap.Value.TryGetValue(c, out pattern);
 
     public static Size Measure(string? text, double fontSize)
@@ -202,21 +203,21 @@ public static class PixelFont
     private static string[] SplitLines(string? text) =>
         (text ?? string.Empty).Replace("\r", string.Empty).Split('\n');
 
-    private static ulong GlyphBits(bool[] glyph)
+    private static UInt128 GlyphBits(bool[] glyph)
     {
-        ulong bits = 0;
+        UInt128 bits = 0;
         for (var i = 0; i < glyph.Length && i < 64; i++)
         {
             if (glyph[i])
-                bits |= 1UL << i;
+                bits |= (UInt128)1 << i;
         }
 
         return bits;
     }
 
-    private static Dictionary<ulong, char> BuildTemplateMap()
+    private static Dictionary<UInt128, char> BuildTemplateMap()
     {
-        var map = new Dictionary<ulong, char>();
+        var map = new Dictionary<UInt128, char>();
         // Приоритет: кириллица (русский интерфейс), затем латиница, цифры, знаки.
         foreach (var c in Charset)
         {
@@ -231,17 +232,17 @@ public static class PixelFont
         return map;
     }
 
-    private static List<(ulong Pattern, char Char)> BuildTemplateList()
+    private static List<(UInt128 Pattern, char Char)> BuildTemplateList()
     {
-        var list = new List<(ulong, char)>();
+        var list = new List<(UInt128, char)>();
         foreach (var pair in TemplateMap.Value)
             list.Add((pair.Key, pair.Value));
         return list;
     }
 
-    private static Dictionary<char, ulong> BuildPatternMap()
+    private static Dictionary<char, UInt128> BuildPatternMap()
     {
-        var map = new Dictionary<char, ulong>();
+        var map = new Dictionary<char, UInt128>();
         foreach (var c in Charset)
         {
             if (char.IsWhiteSpace(c))
@@ -265,15 +266,17 @@ public static class PixelFont
             var width = GlyphCols * SampleSize;
             var height = GlyphRows * SampleSize;
             var typeface = new Typeface(new FontFamily("Consolas"), FontStyles.Normal,
-                FontWeights.Bold, FontStretches.Normal);
+                FontWeights.Normal, FontStretches.Normal);
             var formatted = new FormattedText(c.ToString(), CultureInfo.InvariantCulture,
-                FlowDirection.LeftToRight, typeface, 66, Brushes.White, 1.0);
+                FlowDirection.LeftToRight, typeface, 80, Brushes.White, 1.0);
 
             var visual = new DrawingVisual();
             using (var dc = visual.RenderOpen())
             {
                 dc.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, width, height));
-                dc.DrawText(formatted, new Point(-1, -2));
+                // Базовая линия на 7-м ряду сетки, чтобы сверху и снизу оставались поля.
+                var baseline = 7.8 * SampleSize;
+                dc.DrawText(formatted, new Point(2, baseline - formatted.Baseline));
             }
 
             var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
@@ -297,7 +300,7 @@ public static class PixelFont
                         count++;
                 }
 
-                if (count >= (SampleSize * SampleSize) * 0.34)
+                if (count >= (SampleSize * SampleSize) * 0.30)
                     result[r * GlyphCols + col] = true;
             }
         }

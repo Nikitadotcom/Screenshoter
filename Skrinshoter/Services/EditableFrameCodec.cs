@@ -950,6 +950,26 @@ public static class EditableFrameCodec
             looseMask?.Dispose();
         }
 
+        // Убираем дубли/фрагменты одного и того же текстового блока.
+        var textObjects = ctx.Objects.Where(o => o.Kind == EditableObjectKind.Text)
+            .OrderByDescending(o => o.Bounds.Width * o.Bounds.Height).ToList();
+        for (var i = textObjects.Count - 1; i >= 0; i--)
+        {
+            var smaller = textObjects[i];
+            var area = smaller.Bounds.Width * smaller.Bounds.Height;
+            for (var j = 0; j < i; j++)
+            {
+                var bigger = textObjects[j];
+                var inter = WpfRect.Intersect(smaller.Bounds, bigger.Bounds);
+                var interArea = inter.IsEmpty ? 0 : inter.Width * inter.Height;
+                if (interArea >= area * 0.55)
+                {
+                    ctx.Objects.Remove(smaller);
+                    break;
+                }
+            }
+        }
+
         var textBlocks = ctx.Objects.Where(o => o.Kind == EditableObjectKind.Text)
             .Select(o => o.Bounds).ToList();
         if (textBlocks.Count > 0)
@@ -1857,7 +1877,7 @@ public static class EditableFrameCodec
                     var bestLocal = -1.0;
                     for (var d = 0; d <= 9; d++)
                     {
-                        var pattern = PixelFont.TryGetPattern((char)('0' + d), out var bits) ? bits : 0UL;
+                        var pattern = PixelFont.TryGetPattern((char)('0' + d), out var bits) ? bits : (UInt128)0;
                         var local = ScoreBrightGlyph(bgrBytes, width, height, gx, top, cell, pattern);
                         if (local > bestLocal)
                         {
@@ -1903,7 +1923,7 @@ public static class EditableFrameCodec
     }
 
     private static double ScoreBrightGlyph(byte[] bgr, int cols, int rows, double left, double top, double cell,
-        ulong pattern)
+        UInt128 pattern)
     {
         double scoreSum = 0;
         var samples = 3;
@@ -1928,7 +1948,7 @@ public static class EditableFrameCodec
                     bright++;
             }
 
-            var bit = ((pattern >> (r * PixelFont.GlyphCols + c)) & 1UL) != 0;
+            var bit = ((pattern >> (r * PixelFont.GlyphCols + c)) & 1) != 0;
             var observed = bright >= total / 2.0 + 0.5;
             if (observed == bit)
                 scoreSum += 1;
@@ -1951,7 +1971,7 @@ public static class EditableFrameCodec
     {
         if (cell < 1.2)
             return null;
-        ulong pattern = 0;
+        UInt128 pattern = 0;
         double puritySum = 0;
         var samples = 5;
         var totalSamples = samples * samples;
@@ -1977,7 +1997,7 @@ public static class EditableFrameCodec
             var consistency = bit ? fraction : 1.0 - fraction;
             puritySum += consistency;
             if (bit)
-                pattern |= 1UL << (r * PixelFont.GlyphCols + c);
+                pattern |= (UInt128)1 << (r * PixelFont.GlyphCols + c);
         }
 
         var purity = puritySum / (PixelFont.GlyphRows * PixelFont.GlyphCols);
