@@ -1,19 +1,17 @@
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using OpenCvSharp;
-using ZXing.Common;
-using ZXing.Common.ReedSolomon;
 using CvPoint = OpenCvSharp.Point;
 using CvRect = OpenCvSharp.Rect;
 using CvSize = OpenCvSharp.Size;
 using WpfColor = System.Windows.Media.Color;
 using WpfPoint = System.Windows.Point;
 using WpfRect = System.Windows.Rect;
+using WpfSize = System.Windows.Size;
 
 namespace SkrinshoterClone.Services;
 
@@ -42,14 +40,9 @@ public sealed class EditableObjectData
 
 public sealed class EditableFrameVisual
 {
-    public int Left { get; init; }
-    public int Top { get; init; }
-    public int Width { get; init; }
-    public int Height { get; init; }
-    public int ModuleSize { get; init; }
-    public WpfRect InnerBounds { get; init; }
-    public IReadOnlyList<WpfRect> WhiteStrips { get; init; } = Array.Empty<WpfRect>();
-    public IReadOnlyList<WpfRect> BlackRects { get; init; } = Array.Empty<WpfRect>();
+    public Geometry RingGeometry { get; init; } = null!;
+    public WpfRect RingBounds { get; init; }
+    public WpfRect ElementBounds { get; init; }
 }
 
 public sealed class EditableDecodeResult
@@ -60,30 +53,75 @@ public sealed class EditableDecodeResult
 }
 
 /// <summary>
-/// Кодирует элементы аннотаций в полосатую рамку вокруг объекта и декодирует
-/// такие рамки из пикселей изображения (в т.ч. после масштабирования и JPEG).
+/// Тонкая (3 px) шахматная рамка снаружи контура элемента + пиксельный шрифт.
+/// Геометрия, цвет, толщина и размер стрелки считываются из пикселей самого
+/// элемента; рамка служит маркером «это редактируемый объект».
 /// </summary>
 public static class EditableFrameCodec
 {
-    public const int ModuleSize = 3;
-    public const int RingModules = 6;
-    public const int FinderModules = 4;
-    private const int DataRows = RingModules - 2; // 4
-    private const int CornerBlock = RingModules; // 6
-    private const int ParityBytes = 16;
-    private const int MaxFrameModules = 2000;
-    private const int MaxCapacityBytes = 32768;
-    private const int MinDataSideModules = 4;
-    private const byte FormatVersion = 1;
+    public const double FrameWidth = 3.0;
+    public const double CheckerModule = 3.0;
 
-    private static readonly ReedSolomonEncoder RsEncoder = new(GenericGF.QR_CODE_FIELD_256);
-    private static readonly ReedSolomonDecoder RsDecoder = new(GenericGF.QR_CODE_FIELD_256);
+    public static readonly WpfColor[] Palette =
+    {
+        WpfColor.FromRgb(0xFF, 0x3B, 0x30),
+        Colors.White,
+        WpfColor.FromRgb(0xFF, 0xCC, 0x00),
+        WpfColor.FromRgb(0x34, 0xC7, 0x59),
+        WpfColor.FromRgb(0x00, 0x7A, 0xFF),
+        WpfColor.FromRgb(0xAF, 0x52, 0xDE),
+        WpfColor.FromRgb(0xFF, 0x95, 0x00),
+        WpfColor.FromRgb(0x32, 0xAD, 0xE6),
+        WpfColor.FromRgb(0x1C, 0x1C, 0x1E)
+    };
 
-    private static readonly uint[] CrcTable = BuildCrcTable();
+    private static readonly byte[][] PaletteBgr =
+        Palette.Select(c => new[] { c.B, c.G, c.R }).ToArray();
+
+    private static readonly Lazy<Brush> CheckerBrush = new(BuildCheckerBrush);
+    private static readonly int[] ColorOrder = { 0, 2, 3, 4, 5, 6, 7, 8, 1 };
 
     public static bool IsCoreKind(EditableObjectKind kind) =>
         kind is EditableObjectKind.Line or EditableObjectKind.Arrow or EditableObjectKind.Rectangle
             or EditableObjectKind.Ellipse or EditableObjectKind.Text or EditableObjectKind.Number;
+
+    private static Brush BuildCheckerBrush()
+    {
+        var group = new DrawingGroup();
+        using (var dc = group.Open())
+        {
+            dc.DrawRectangle(Brushes.White, null, new WpfRect(0, 0, 6, 6));
+            dc.DrawRectangle(Brushes.Black, null, new WpfRect(0, 0, 3, 3));
+            dc.DrawRectangle(Brushes.Black, null, new WpfRect(3, 3, 3, 3));
+        }
+
+        group.Freeze();
+        var brush = new DrawingBrush(group)
+        {
+            TileMode = TileMode.Tile,
+            ViewboxUnits = BrushMappingMode.Absolute,
+            Viewbox = new WpfRect(0, 0, 6, 6),
+            ViewportUnits = BrushMappingMode.Absolute,
+            Viewport = new WpfRect(0, 0, 6, 6),
+            Stretch = Stretch.None,
+            AlignmentX = AlignmentX.Left,
+            AlignmentY = AlignmentY.Top
+        };
+        brush.Freeze();
+        return brush;
+    }
+
+    public static double ArrowHeadSize(EditableObjectData data) =>
+        Math.Max(11, data.Thickness * 4.5) * Math.Max(0.5, data.ArrowSize);
+
+    private static bool IsPointFinite(WpfPoint p) =>
+        !double.IsNaN(p.X) && !double.IsNaN(p.Y) && !double.IsInfinity(p.X) && !double.IsInfinity(p.Y);
+
+    private static bool IsRectFinite(WpfRect r) =>
+        !r.IsEmpty && !double.IsNaN(r.X) && !double.IsNaN(r.Y) && !double.IsNaN(r.Width) &&
+        !double.IsNaN(r.Height) && !double.IsInfinity(r.X) && !double.IsInfinity(r.Y) &&
+        !double.IsInfinity(r.Width) && !double.IsInfinity(r.Height) &&
+        r.Width >= 0.5 && r.Height >= 0.5;
 
     public static IReadOnlyList<EditableFrameVisual> BuildFrames(IEnumerable<EditableObjectData> objects)
     {
@@ -100,12 +138,12 @@ public static class EditableFrameCodec
 
     public static void DrawFrames(DrawingContext dc, IEnumerable<EditableFrameVisual> frames)
     {
+        var brush = CheckerBrush.Value;
         foreach (var frame in frames)
         {
-            foreach (var strip in frame.WhiteStrips)
-                dc.DrawRectangle(Brushes.White, null, strip);
-            foreach (var rect in frame.BlackRects)
-                dc.DrawRectangle(Brushes.Black, null, rect);
+            if (frame.RingGeometry == null)
+                continue;
+            dc.DrawGeometry(brush, null, frame.RingGeometry);
         }
     }
 
@@ -114,753 +152,345 @@ public static class EditableFrameCodec
         if (!IsCoreKind(data.Kind))
             return null;
 
-        var bbox = data.Bounds;
-        if (bbox.IsEmpty || bbox.Width < 0.5 || bbox.Height < 0.5)
-            return null;
-        if (double.IsNaN(bbox.X) || double.IsNaN(bbox.Y) || double.IsNaN(bbox.Width) ||
-            double.IsNaN(bbox.Height) || double.IsInfinity(bbox.Width) || double.IsInfinity(bbox.Height))
-            return null;
-
-        var text = data.Text ?? string.Empty;
-        byte[] extra = data.Kind is EditableObjectKind.Text or EditableObjectKind.Number
-            ? BuildTextExtra(text)
-            : Array.Empty<byte>();
-        var payloadLength = 18 + extra.Length + 4;
-
-        var s = ModuleSize;
-        var minW = Math.Max(CornerBlock * 2 + MinDataSideModules,
-            (int)Math.Ceiling((bbox.Width + 2.0 * CornerBlock * s) / s));
-        var minH = Math.Max(CornerBlock * 2 + MinDataSideModules,
-            (int)Math.Ceiling((bbox.Height + 2.0 * CornerBlock * s) / s));
-
-        var w = minW;
-        var h = minH;
-        List<int> blocks;
-
-        while (true)
-        {
-            if (w > MaxFrameModules || h > MaxFrameModules)
-                return null;
-
-            var cells = DataCellCount(w, h);
-            var capacity = cells / 8;
-            if (capacity > MaxCapacityBytes)
-                return null;
-
-            blocks = ComputeBlocks(capacity, ParityBytes);
-            if (blocks.Count > 0)
-            {
-                var dataCapacity = blocks.Sum(len => len - ParityBytes);
-                if (dataCapacity >= payloadLength)
-                    break;
-            }
-
-            w++;
-            h++;
-        }
-
-        var dataCapacityTotal = blocks.Sum(len => len - ParityBytes);
-        var outerW = w * s;
-        var outerH = h * s;
-        var centerX = bbox.X + bbox.Width / 2.0;
-        var centerY = bbox.Y + bbox.Height / 2.0;
-        var left = (int)Math.Round(centerX - outerW / 2.0);
-        var top = (int)Math.Round(centerY - outerH / 2.0);
-        var inner = new WpfRect(left + CornerBlock * s, top + CornerBlock * s,
-            (w - 2 * CornerBlock) * s, (h - 2 * CornerBlock) * s);
-
-        var payload = BuildPayload(data, extra, inner);
-        if (payload == null || payload.Length > dataCapacityTotal)
-            return null;
-
-        var dataBuffer = new byte[dataCapacityTotal];
-        Array.Copy(payload, dataBuffer, payload.Length);
-
-        var bitBytes = EncodeCodeword(dataBuffer, blocks);
-        var cellsList = EnumerateDataCells(w, h).ToList();
-        var blackCells = new HashSet<(int C, int R)>();
-
-        for (var i = 0; i < cellsList.Count; i++)
-        {
-            var byteIndex = i / 8;
-            var bitIndex = 7 - (i % 8);
-            if (byteIndex < bitBytes.Length && ((bitBytes[byteIndex] >> bitIndex) & 1) != 0)
-                blackCells.Add(cellsList[i]);
-        }
-
-        AddFinderCells(blackCells, w, h, 0, 0);
-        AddFinderCells(blackCells, w, h, w - CornerBlock, 0);
-        AddFinderCells(blackCells, w, h, 0, h - CornerBlock);
-        AddFinderCells(blackCells, w, h, w - CornerBlock, h - CornerBlock);
-
-        var blackRects = blackCells
-            .Select(cell => new WpfRect(left + cell.C * s, top + cell.R * s, s, s))
-            .ToList();
-
-        var ringThickness = CornerBlock * s;
-        var whiteStrips = new List<WpfRect>
-        {
-            new(left, top, outerW, ringThickness),
-            new(left, top + outerH - ringThickness, outerW, ringThickness),
-            new(left, top + ringThickness, ringThickness, outerH - 2 * ringThickness),
-            new(left + outerW - ringThickness, top + ringThickness, ringThickness, outerH - 2 * ringThickness)
-        };
-
-        return new EditableFrameVisual
-        {
-            Left = left,
-            Top = top,
-            Width = outerW,
-            Height = outerH,
-            ModuleSize = s,
-            InnerBounds = inner,
-            WhiteStrips = whiteStrips,
-            BlackRects = blackRects
-        };
-    }
-
-    private static byte[]? BuildPayload(EditableObjectData data, byte[] extra, WpfRect inner)
-    {
-        var payload = new List<byte>(64);
-        payload.Add((byte)'S');
-        payload.Add((byte)'K');
-        payload.Add(FormatVersion);
-        payload.Add((byte)data.Kind);
-        payload.Add(data.Color.R);
-        payload.Add(data.Color.G);
-        payload.Add(data.Color.B);
-        payload.Add(ClampByte(data.Thickness));
-        payload.Add(ClampByte(data.ArrowSize * 100.0));
-        payload.Add(ClampByte(data.FontSize));
-
         if (data.Kind is EditableObjectKind.Line or EditableObjectKind.Arrow)
         {
-            WriteUInt16(payload, Normalize(data.Start.X, inner.X, inner.Width));
-            WriteUInt16(payload, Normalize(data.Start.Y, inner.Y, inner.Height));
-            WriteUInt16(payload, Normalize(data.End.X, inner.X, inner.Width));
-            WriteUInt16(payload, Normalize(data.End.Y, inner.Y, inner.Height));
-        }
-        else
-        {
-            WriteUInt16(payload, Normalize(data.Bounds.X, inner.X, inner.Width));
-            WriteUInt16(payload, Normalize(data.Bounds.Y, inner.Y, inner.Height));
-            WriteUInt16(payload, Normalize(data.Bounds.Width, 0, inner.Width));
-            WriteUInt16(payload, Normalize(data.Bounds.Height, 0, inner.Height));
-        }
-
-        payload.AddRange(extra);
-        var crc = Crc32(payload.ToArray());
-        payload.Add((byte)(crc & 0xFF));
-        payload.Add((byte)((crc >> 8) & 0xFF));
-        payload.Add((byte)((crc >> 16) & 0xFF));
-        payload.Add((byte)((crc >> 24) & 0xFF));
-        return payload.ToArray();
-    }
-
-    private static byte[] BuildTextExtra(string text)
-    {
-        var bytes = Encoding.UTF8.GetBytes(text);
-        if (bytes.Length > ushort.MaxValue)
-            bytes = bytes.Take(ushort.MaxValue).ToArray();
-        var result = new byte[2 + bytes.Length];
-        result[0] = (byte)(bytes.Length & 0xFF);
-        result[1] = (byte)((bytes.Length >> 8) & 0xFF);
-        Array.Copy(bytes, 0, result, 2, bytes.Length);
-        return result;
-    }
-
-    private static byte[] EncodeCodeword(byte[] dataBytes, List<int> blockLengths)
-    {
-        using var output = new MemoryStream();
-        var dataOffset = 0;
-        foreach (var blockLen in blockLengths)
-        {
-            var dataLen = blockLen - ParityBytes;
-            var toEncode = new int[blockLen];
-            for (var i = 0; i < dataLen; i++)
-                toEncode[i] = dataBytes[dataOffset + i];
-            RsEncoder.encode(toEncode, ParityBytes);
-            dataOffset += dataLen;
-
-            var blockBytes = new byte[blockLen];
-            for (var i = 0; i < blockLen; i++)
-                blockBytes[i] = (byte)toEncode[i];
-            output.Write(blockBytes, 0, blockBytes.Length);
-        }
-
-        return output.ToArray();
-    }
-
-    private static byte[]? DecodeCodeword(byte[] codeword, List<int> blockLengths)
-    {
-        using var output = new MemoryStream();
-        var offset = 0;
-        foreach (var blockLen in blockLengths)
-        {
-            if (blockLen <= ParityBytes)
+            if (!IsPointFinite(data.Start) || !IsPointFinite(data.End))
                 return null;
-            var dataLen = blockLen - ParityBytes;
-            var received = new int[blockLen];
-            for (var i = 0; i < blockLen; i++)
-                received[i] = codeword[offset + i];
-
-            try
-            {
-                if (!RsDecoder.decode(received, ParityBytes))
-                    return null;
-            }
-            catch
-            {
+            if ((data.End - data.Start).Length < 0.5)
                 return null;
+        }
+        else if (!IsRectFinite(data.Bounds))
+        {
+            return null;
+        }
+
+        var thickness = Math.Max(1.0, data.Thickness);
+        Geometry? visible;
+        Geometry? expanded;
+        try
+        {
+            (visible, expanded) = BuildContourGeometries(data, thickness, FrameWidth);
+            if (visible == null || expanded == null)
+                return null;
+
+            var ring = Geometry.Combine(expanded, visible, GeometryCombineMode.Exclude, null, 0.1,
+                ToleranceType.Absolute);
+            if (ring == null || ring.IsEmpty())
+                return null;
+            ring.Freeze();
+
+            var elemBounds = data.Kind is EditableObjectKind.Line or EditableObjectKind.Arrow
+                ? visible.Bounds
+                : ElementRect(data);
+            var ringBounds = expanded.Bounds;
+            return new EditableFrameVisual
+            {
+                RingGeometry = ring,
+                RingBounds = ringBounds,
+                ElementBounds = elemBounds
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static WpfRect ElementRect(EditableObjectData data) =>
+        data.Kind is EditableObjectKind.Line or EditableObjectKind.Arrow
+            ? new WpfRect(Math.Min(data.Start.X, data.End.X), Math.Min(data.Start.Y, data.End.Y),
+                Math.Max(1, Math.Abs(data.End.X - data.Start.X)), Math.Max(1, Math.Abs(data.End.Y - data.Start.Y)))
+            : data.Bounds;
+
+    private static WpfRect Inflate(WpfRect r, double d) =>
+        new(r.X - d, r.Y - d, r.Width + 2 * d, r.Height + 2 * d);
+
+    private static Geometry Widen(Geometry path, double thickness)
+    {
+        var pen = new Pen(Brushes.Black, thickness)
+        {
+            LineJoin = PenLineJoin.Round,
+            StartLineCap = PenLineCap.Round,
+            EndLineCap = PenLineCap.Round
+        };
+        return path.GetWidenedPathGeometry(pen, 0.1, ToleranceType.Absolute);
+    }
+
+    private static Geometry LinePath(WpfPoint a, WpfPoint b)
+    {
+        var geometry = new StreamGeometry();
+        using (var ctx = geometry.Open())
+        {
+            ctx.BeginFigure(a, false, false);
+            ctx.LineTo(b, true, false);
+        }
+
+        return geometry;
+    }
+
+    private static Geometry TrianglePath(WpfPoint p1, WpfPoint p2, WpfPoint p3)
+    {
+        var geometry = new StreamGeometry();
+        using (var ctx = geometry.Open())
+        {
+            ctx.BeginFigure(p1, true, true);
+            ctx.LineTo(p2, true, false);
+            ctx.LineTo(p3, true, false);
+        }
+
+        return geometry;
+    }
+
+    private static (WpfPoint LineEnd, WpfPoint P2, WpfPoint P3, double Head) ArrowGeometryPoints(
+        EditableObjectData data)
+    {
+        var vector = data.End - data.Start;
+        var length = vector.Length;
+        if (length < 0.01)
+            return (data.End, data.End, data.End, 0);
+        var dir = vector / length;
+        var perp = new Vector(-dir.Y, dir.X);
+        var head = Math.Min(ArrowHeadSize(data), Math.Max(2, length * 0.9));
+        var lineEnd = data.End - dir * (head * 0.55);
+        var p2 = data.End - dir * head + perp * (head * 0.45);
+        var p3 = data.End - dir * head - perp * (head * 0.45);
+        return (lineEnd, p2, p3, head);
+    }
+
+    private static (Geometry? Visible, Geometry? Expanded) BuildContourGeometries(
+        EditableObjectData data, double thickness, double frameWidth)
+    {
+        switch (data.Kind)
+        {
+            case EditableObjectKind.Line:
+            {
+                var path = LinePath(data.Start, data.End);
+                return (Widen(path, thickness), Widen(path, thickness + 2 * frameWidth));
             }
-
-            for (var i = 0; i < dataLen; i++)
-                output.WriteByte((byte)received[i]);
-            offset += blockLen;
+            case EditableObjectKind.Arrow:
+            {
+                var pts = ArrowGeometryPoints(data);
+                if (pts.Head <= 0)
+                    return (null, null);
+                var shaft = LinePath(data.Start, pts.LineEnd);
+                var triangle = TrianglePath(data.End, pts.P2, pts.P3);
+                var visibleShaft = Widen(shaft, thickness);
+                var visible = Geometry.Combine(visibleShaft, triangle, GeometryCombineMode.Union, null, 0.1,
+                    ToleranceType.Absolute);
+                var expandedShaft = Widen(shaft, thickness + 2 * frameWidth);
+                var expandedTriangle = Geometry.Combine(triangle, Widen(triangle, 2 * frameWidth),
+                    GeometryCombineMode.Union, null, 0.1, ToleranceType.Absolute);
+                var expanded = Geometry.Combine(expandedShaft, expandedTriangle, GeometryCombineMode.Union,
+                    null, 0.1, ToleranceType.Absolute);
+                return (visible, expanded);
+            }
+            case EditableObjectKind.Rectangle:
+            case EditableObjectKind.Text:
+            {
+                var r = data.Bounds;
+                return (new RectangleGeometry(r), new RectangleGeometry(Inflate(r, frameWidth)));
+            }
+            case EditableObjectKind.Ellipse:
+            case EditableObjectKind.Number:
+            {
+                var r = data.Bounds;
+                var center = new WpfPoint(r.X + r.Width / 2, r.Y + r.Height / 2);
+                var rx = r.Width / 2;
+                var ry = r.Height / 2;
+                var visible = new EllipseGeometry(center, rx, ry);
+                var expanded = new EllipseGeometry(center, rx + frameWidth, ry + frameWidth);
+                return (visible, expanded);
+            }
+            default:
+                return (null, null);
         }
-
-        return output.ToArray();
     }
 
-    private static List<int> ComputeBlocks(int capacityBytes, int parityBytes)
+    /// <summary>
+    /// Рисует объект так же, как редактор (для самопроверки кодека).
+    /// </summary>
+    public static void DrawObject(DrawingContext dc, EditableObjectData data)
     {
-        var blocks = new List<int>();
-        if (capacityBytes <= parityBytes)
-            return blocks;
+        var brush = new SolidColorBrush(data.Color);
+        brush.Freeze();
+        var thickness = Math.Max(1, data.Thickness);
 
-        var blockCount = (capacityBytes + 254) / 255;
-        var baseSize = capacityBytes / blockCount;
-        var remainder = capacityBytes % blockCount;
-        for (var i = 0; i < blockCount; i++)
+        switch (data.Kind)
         {
-            var len = baseSize + (i < remainder ? 1 : 0);
-            if (len <= parityBytes)
-                return new List<int>();
-            blocks.Add(len);
+            case EditableObjectKind.Line:
+            {
+                var pen = new Pen(brush, thickness)
+                {
+                    StartLineCap = PenLineCap.Round,
+                    EndLineCap = PenLineCap.Round
+                };
+                dc.DrawLine(pen, data.Start, data.End);
+                break;
+            }
+            case EditableObjectKind.Arrow:
+            {
+                var pts = ArrowGeometryPoints(data);
+                if (pts.Head <= 0)
+                    break;
+                var pen = new Pen(brush, thickness)
+                {
+                    StartLineCap = PenLineCap.Round,
+                    EndLineCap = PenLineCap.Round
+                };
+                dc.DrawLine(pen, data.Start, pts.LineEnd);
+                var triangle = TrianglePath(data.End, pts.P2, pts.P3);
+                dc.DrawGeometry(brush, null, triangle);
+                break;
+            }
+            case EditableObjectKind.Rectangle:
+            {
+                var inset = thickness / 2.0;
+                var centerline = Inflate(data.Bounds, -inset);
+                if (centerline.Width < 1 || centerline.Height < 1)
+                    break;
+                var pen = new Pen(brush, thickness) { LineJoin = PenLineJoin.Miter };
+                dc.DrawRectangle(null, pen, centerline);
+                break;
+            }
+            case EditableObjectKind.Ellipse:
+            {
+                var r = data.Bounds;
+                var center = new WpfPoint(r.X + r.Width / 2, r.Y + r.Height / 2);
+                var rx = Math.Max(0.5, r.Width / 2 - thickness / 2);
+                var ry = Math.Max(0.5, r.Height / 2 - thickness / 2);
+                var pen = new Pen(brush, thickness);
+                dc.DrawEllipse(null, pen, center, rx, ry);
+                break;
+            }
+            case EditableObjectKind.Text:
+            {
+                PixelFont.DrawText(dc, data.Text, data.Bounds.X, data.Bounds.Y, data.FontSize, data.Color);
+                break;
+            }
+            case EditableObjectKind.Number:
+            {
+                var r = data.Bounds;
+                var size = Math.Min(r.Width, r.Height);
+                var rect = new WpfRect(r.X + (r.Width - size) / 2, r.Y + (r.Height - size) / 2, size, size);
+                var border = Math.Max(1.5, size * 0.05);
+                var pen = new Pen(Brushes.White, border);
+                pen.Freeze();
+                var rx = Math.Max(1, size / 2 - border / 2);
+                var center = new WpfPoint(rect.X + size / 2, rect.Y + size / 2);
+                dc.DrawEllipse(brush, pen, center, rx, rx);
+                PixelFont.DrawNumberText(dc, data.Text, rect, Colors.White);
+                break;
+            }
         }
-
-        return blocks;
     }
 
-    private static IEnumerable<(int C, int R)> EnumerateDataCells(int w, int h)
-    {
-        var t = CornerBlock;
-        for (var r = 1; r <= DataRows; r++)
-        for (var c = t; c < w - t; c++)
-            yield return (c, r);
-
-        for (var c = w - t + 1; c <= w - 2; c++)
-        for (var r = t; r < h - t; r++)
-            yield return (c, r);
-
-        for (var r = h - t + 1; r <= h - 2; r++)
-        for (var c = t; c < w - t; c++)
-            yield return (c, r);
-
-        for (var c = 1; c <= DataRows; c++)
-        for (var r = t; r < h - t; r++)
-            yield return (c, r);
-    }
-
-    private static int DataCellCount(int w, int h) =>
-        EnumerateDataCells(w, h).Count();
-
-    private static void AddFinderCells(HashSet<(int C, int R)> cells, int w, int h, int baseC, int baseR)
-    {
-        for (var br = 0; br < CornerBlock; br++)
-        for (var bc = 0; bc < CornerBlock; bc++)
-        {
-            var fr = br - 1;
-            var fc = bc - 1;
-            var inFinder = fr is >= 0 and < FinderModules && fc is >= 0 and < FinderModules;
-            if (!inFinder)
-                continue;
-
-            var black = fr == 0 || fr == FinderModules - 1 || fc == 0 || fc == FinderModules - 1;
-            if (black)
-                cells.Add((baseC + bc, baseR + br));
-        }
-    }
-
-    private static ushort Normalize(double value, double start, double length)
-    {
-        if (length <= 0.0001)
-            return 0;
-        var normalized = (value - start) / length * 65535.0;
-        return (ushort)Math.Clamp((int)Math.Round(normalized), 0, 65535);
-    }
-
-    private static double Denormalize(ushort value, double start, double length) =>
-        start + value / 65535.0 * length;
-
-    private static byte ClampByte(double value) =>
-        (byte)Math.Clamp((int)Math.Round(value), 0, 255);
-
-    private static void WriteUInt16(List<byte> list, ushort value)
-    {
-        list.Add((byte)(value & 0xFF));
-        list.Add((byte)((value >> 8) & 0xFF));
-    }
-
-    private static ushort ReadUInt16(byte[] data, int offset) =>
-        (ushort)(data[offset] | (data[offset + 1] << 8));
-
-    private static uint Crc32(byte[] data)
-    {
-        var crc = 0xFFFFFFFFu;
-        foreach (var b in data)
-            crc = CrcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
-        return ~crc;
-    }
-
-    private static uint[] BuildCrcTable()
-    {
-        var table = new uint[256];
-        for (uint i = 0; i < 256; i++)
-        {
-            var c = i;
-            for (var k = 0; k < 8; k++)
-                c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            table[i] = c;
-        }
-
-        return table;
-    }
-
-    // ---------------------------------------------------------------- decoding
+    // ================================================================ decoding
 
     public static string Diagnose(BitmapSource source)
     {
-        using var gray = ToGrayMat(source);
-        var candidates = FindFinderCandidates(gray);
-        return $"finders={candidates.Count}: " +
-               string.Join("; ", candidates.Take(10).Select(c =>
-                   $"{c.X:F1},{c.Y:F1},m={c.Module:F2}"));
+        try
+        {
+            using var bgr = ToBgrMat(source);
+            using var gray = new Mat();
+            Cv2.CvtColor(bgr, gray, ColorConversionCodes.BGR2GRAY);
+            var ctx = Analyze(gray, bgr, source.PixelWidth, source.PixelHeight, diagnose: true);
+            return ctx.Diagnostic;
+        }
+        catch (Exception ex)
+        {
+            return "diagnose error: " + ex.Message;
+        }
     }
 
     public static EditableDecodeResult? Decode(BitmapSource source)
     {
         try
         {
-            using var gray = ToGrayMat(source);
-            var frames = FindAndDecodeFrames(gray);
-            if (frames.Count == 0)
+            using var bgr = ToBgrMat(source);
+            using var gray = new Mat();
+            Cv2.CvtColor(bgr, gray, ColorConversionCodes.BGR2GRAY);
+
+            var ctx = Analyze(gray, bgr, source.PixelWidth, source.PixelHeight, diagnose: false);
+            if (ctx.Objects.Count == 0)
                 return null;
 
             using var mask = new Mat(gray.Rows, gray.Cols, MatType.CV_8UC1, Scalar.All(0));
-            foreach (var frame in frames)
-                DrawFrameMask(mask, frame);
-            foreach (var frame in frames)
-                DrawObjectMask(mask, frame.Data);
+            foreach (var obj in ctx.Objects)
+            {
+                using var ringMask = RenderRingMask(obj, gray.Cols, gray.Rows);
+                Cv2.BitwiseOr(mask, ringMask, mask);
+                DrawObjectMask(mask, obj);
+            }
 
-            DilateMask(mask);
+            using var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new CvSize(5, 5));
+            Cv2.Dilate(mask, mask, kernel, iterations: 1);
 
-            using var bgr = ToBgrMat(source);
             using var inpainted = new Mat();
-            Cv2.Inpaint(bgr, mask, inpainted, 3, InpaintTypes.Telea);
+            Cv2.Inpaint(bgr, mask, inpainted, 4, InpaintTypes.Telea);
             var baseImage = MatToBitmapSource(inpainted);
 
             return new EditableDecodeResult
             {
                 BaseImage = baseImage,
-                Objects = frames.Select(f => f.Data).ToList(),
-                FrameCount = frames.Count
+                Objects = ctx.Objects,
+                FrameCount = ctx.Objects.Count
             };
         }
         catch (Exception ex)
         {
-            AppLog.Write("EditableFrame decode failed: " + ex.Message);
+            AppLog.Write("EditableFrame decode failed: " + ex);
             return null;
         }
     }
 
-    private sealed class DecodedFrame
+    private static Mat RenderRingMask(EditableObjectData data, int width, int height)
     {
-        public EditableObjectData Data { get; init; } = null!;
-        public WpfRect Outer { get; init; }
-        public WpfRect Inner { get; init; }
-    }
-
-    private readonly record struct FinderCandidate(double X, double Y, double Module);
-
-    private static readonly int[] DimensionOffsets = { 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7 };
-
-    private static byte[] ExtractGrayBytes(Mat gray)
-    {
-        var rows = gray.Rows;
-        var cols = gray.Cols;
-        var step = (int)gray.Step();
-        var bytes = new byte[rows * cols];
-        var data = gray.Data;
-        if (gray.IsContinuous())
+        var mask = new Mat(height, width, MatType.CV_8UC1, Scalar.All(0));
+        var frame = BuildFrame(data);
+        if (frame?.RingGeometry == null)
+            return mask;
+        try
         {
-            Marshal.Copy(data, bytes, 0, bytes.Length);
-        }
-        else
-        {
-            for (var y = 0; y < rows; y++)
-                Marshal.Copy(IntPtr.Add(data, y * step), bytes, y * cols, cols);
-        }
+            var bounds = frame.RingBounds;
+            var x0 = Math.Max(0, (int)Math.Floor(bounds.X));
+            var y0 = Math.Max(0, (int)Math.Floor(bounds.Y));
+            var x1 = Math.Min(width, (int)Math.Ceiling(bounds.Right));
+            var y1 = Math.Min(height, (int)Math.Ceiling(bounds.Bottom));
+            var w = x1 - x0;
+            var h = y1 - y0;
+            if (w <= 0 || h <= 0)
+                return mask;
 
-        return bytes;
-    }
-
-    private static List<DecodedFrame> FindAndDecodeFrames(Mat gray)
-    {
-        var grayBytes = ExtractGrayBytes(gray);
-        var cols = gray.Cols;
-        var rows = gray.Rows;
-        var candidates = FindFinderCandidates(gray);
-        var results = new List<DecodedFrame>();
-        var seen = new HashSet<(int, int, int, int)>();
-
-        if (candidates.Count < 4)
-            return results;
-
-        var n = candidates.Count;
-        for (var ia = 0; ia < n; ia++)
-        {
-            var a = candidates[ia];
-            for (var ib = 0; ib < n; ib++)
+            var visual = new DrawingVisual();
+            using (var dc = visual.RenderOpen())
             {
-                if (ib == ia)
-                    continue;
-                var b = candidates[ib];
-                if (b.X - a.X < a.Module * 10.0)
-                    continue;
-                if (Math.Abs(b.Y - a.Y) > Math.Max(1.5, a.Module * 1.8))
-                    continue;
-                if (SizeMismatch(a, b))
-                    continue;
+                dc.DrawRectangle(Brushes.Black, null, new WpfRect(0, 0, w, h));
+                dc.PushTransform(new TranslateTransform(-x0, -y0));
+                dc.DrawGeometry(Brushes.White, null, frame.RingGeometry);
+                dc.Pop();
+            }
 
-                for (var ic = 0; ic < n; ic++)
-                {
-                    if (ic == ia || ic == ib)
-                        continue;
-                    var c = candidates[ic];
-                    if (c.Y - a.Y < a.Module * 10.0)
-                        continue;
-                    if (Math.Abs(c.X - a.X) > Math.Max(1.5, a.Module * 1.8))
-                        continue;
-                    if (SizeMismatch(a, c) || SizeMismatch(b, c))
-                        continue;
-
-                    var expectedDX = b.X + c.X - a.X;
-                    var expectedDY = b.Y + c.Y - a.Y;
-
-                    for (var id = 0; id < n; id++)
-                    {
-                        if (id == ia || id == ib || id == ic)
-                            continue;
-                        var d = candidates[id];
-                        if (Math.Abs(d.X - expectedDX) > Math.Max(2.0, a.Module * 2.0) ||
-                            Math.Abs(d.Y - expectedDY) > Math.Max(2.0, a.Module * 2.0))
-                            continue;
-
-                        var decoded = TryDecodeCandidate(grayBytes, cols, rows, a, b, c, d, seen);
-                        if (decoded != null)
-                            results.Add(decoded);
-                    }
-                }
+            var bitmap = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+            bitmap.Render(visual);
+            var stride = w * 4;
+            var pixels = new byte[stride * h];
+            bitmap.CopyPixels(pixels, stride, 0);
+            var dataPtr = mask.Data;
+            for (var y = 0; y < h; y++)
+            for (var x = 0; x < w; x++)
+            {
+                var idx = y * stride + x * 4;
+                var lum = (pixels[idx] + pixels[idx + 1] + pixels[idx + 2]) / 3;
+                if (lum > 30)
+                    mask.Set<byte>(y0 + y, x0 + x, 255);
             }
         }
-
-        return results
-            .GroupBy(f => ((int)Math.Round(f.Outer.X / 4.0), (int)Math.Round(f.Outer.Y / 4.0)))
-            .Select(g => g.First())
-            .ToList();
-    }
-
-    private static bool SizeMismatch(FinderCandidate a, FinderCandidate b)
-    {
-        var max = Math.Max(a.Module, b.Module);
-        var min = Math.Min(a.Module, b.Module);
-        return max <= 0 || min / max < 0.7;
-    }
-
-    private static List<FinderCandidate> FindFinderCandidates(Mat gray)
-    {
-        var all = new List<FinderCandidate>();
-        foreach (var threshold in new[] { 64, 96, 128, 160, 192 })
+        catch (Exception ex)
         {
-            using var binary = new Mat();
-            Cv2.Threshold(gray, binary, threshold, 255, ThresholdTypes.BinaryInv);
-            Cv2.FindContours(binary, out CvPoint[][] contours, out HierarchyIndex[] hierarchy,
-                RetrievalModes.Tree, ContourApproximationModes.ApproxSimple);
-
-            for (var i = 0; i < contours.Length; i++)
-            {
-                var childIndex = hierarchy[i].Child;
-                if (childIndex < 0)
-                    continue;
-
-                var outer = Cv2.BoundingRect(contours[i]);
-                if (outer.Width < 4 || outer.Height < 4)
-                    continue;
-
-                var outerAspect = outer.Width / (double)outer.Height;
-                if (outerAspect < 0.65 || outerAspect > 1.55)
-                    continue;
-
-                var hole = Cv2.BoundingRect(contours[childIndex]);
-                if (hole.Width < 2 || hole.Height < 2)
-                    continue;
-
-                var cx = outer.X + outer.Width / 2.0;
-                var cy = outer.Y + outer.Height / 2.0;
-                if (Math.Abs(hole.X + hole.Width / 2.0 - cx) > outer.Width * 0.28 ||
-                    Math.Abs(hole.Y + hole.Height / 2.0 - cy) > outer.Height * 0.28)
-                    continue;
-
-                var holeW = hole.Width / (double)outer.Width;
-                var holeH = hole.Height / (double)outer.Height;
-                if (holeW < 0.32 || holeW > 0.78 || holeH < 0.32 || holeH > 0.78)
-                    continue;
-
-                var holeAspect = hole.Width / (double)hole.Height;
-                if (holeAspect < 0.5 || holeAspect > 2.0)
-                    continue;
-
-                var estimates = new List<double>
-                {
-                    ((outer.Width + outer.Height) / 2.0) / FinderModules
-                };
-                var outerArea = Math.Abs(Cv2.ContourArea(contours[i]));
-                if (outerArea > 1.0)
-                    estimates.Add(Math.Sqrt(outerArea) / FinderModules);
-                var holeArea = Math.Abs(Cv2.ContourArea(contours[childIndex]));
-                var holeModules = FinderModules - 2;
-                if (holeArea > 0.5 && holeModules > 0)
-                    estimates.Add(Math.Sqrt(holeArea) / holeModules);
-
-                var module = estimates.Average();
-                if (module < 0.45)
-                    continue;
-
-                all.Add(new FinderCandidate(cx, cy, module));
-            }
+            AppLog.Write("RenderRingMask failed: " + ex.Message);
         }
 
-        var result = new List<FinderCandidate>();
-        foreach (var candidate in all.OrderByDescending(c => c.Module))
-        {
-            var duplicate = result.Any(r =>
-                Math.Abs(r.X - candidate.X) <= Math.Max(1.0, candidate.Module * 0.8) &&
-                Math.Abs(r.Y - candidate.Y) <= Math.Max(1.0, candidate.Module * 0.8) &&
-                Math.Abs(r.Module - candidate.Module) <= Math.Max(0.15, candidate.Module * 0.25));
-            if (!duplicate)
-                result.Add(candidate);
-            if (result.Count >= 300)
-                break;
-        }
-
-        return result;
-    }
-
-    private static DecodedFrame? TryDecodeCandidate(byte[] gray, int cols, int rows,
-        FinderCandidate a, FinderCandidate b, FinderCandidate c, FinderCandidate d,
-        HashSet<(int, int, int, int)> seen)
-    {
-        var avgModule = (a.Module + b.Module + c.Module + d.Module) / 4.0;
-        if (avgModule <= 0)
-            return null;
-
-        var dx = b.X - a.X;
-        var dy = c.Y - a.Y;
-        if (dx <= 0 || dy <= 0)
-            return null;
-
-        var w0 = (int)Math.Round(dx / avgModule) + CornerBlock;
-        var h0 = (int)Math.Round(dy / avgModule) + CornerBlock;
-        if (w0 < CornerBlock * 2 + MinDataSideModules || h0 < CornerBlock * 2 + MinDataSideModules)
-            return null;
-
-        foreach (var dw in DimensionOffsets)
-        {
-            var w = w0 + dw;
-            if (w < CornerBlock * 2 + MinDataSideModules)
-                continue;
-            var sx = dx / (w - CornerBlock);
-            if (sx <= 0.4 || Math.Abs(sx - avgModule) > avgModule * 0.45)
-                continue;
-
-            foreach (var dh in DimensionOffsets)
-            {
-                var h = h0 + dh;
-                if (h < CornerBlock * 2 + MinDataSideModules)
-                    continue;
-                var sy = dy / (h - CornerBlock);
-                if (sy <= 0.4 || Math.Abs(sy - avgModule) > avgModule * 0.45)
-                    continue;
-                if (Math.Abs(sx - sy) / Math.Max(sx, sy) > 0.3)
-                    continue;
-
-                var left = a.X - (CornerBlock / 2.0) * sx;
-                var top = a.Y - (CornerBlock / 2.0) * sy;
-                var key = ((int)Math.Round(left), (int)Math.Round(top), w, h);
-                if (seen.Contains(key))
-                    continue;
-
-                var decoded = TryDecodeGrid(gray, cols, rows, left, top, w, h, sx, sy);
-                if (decoded == null)
-                    continue;
-
-                seen.Add(key);
-                return decoded;
-            }
-        }
-
-        return null;
-    }
-
-    private static DecodedFrame? TryDecodeGrid(byte[] gray, int cols, int rows,
-        double left, double top, int w, int h, double sx, double sy)
-    {
-        var cells = EnumerateDataCells(w, h).ToList();
-        var capacityBytes = cells.Count / 8;
-        if (capacityBytes <= ParityBytes)
-            return null;
-        var blocks = ComputeBlocks(capacityBytes, ParityBytes);
-        if (blocks.Count == 0)
-            return null;
-
-        var codeword = new byte[capacityBytes];
-        for (var bit = 0; bit < capacityBytes * 8; bit++)
-        {
-            var cell = cells[bit];
-            var px = left + (cell.C + 0.5) * sx;
-            var py = top + (cell.R + 0.5) * sy;
-            if (IsDarkModule(gray, cols, rows, px, py))
-                codeword[bit / 8] |= (byte)(1 << (7 - (bit % 8)));
-        }
-
-        var data = DecodeCodeword(codeword, blocks);
-        if (data == null)
-            return null;
-
-        var inner = new WpfRect(left + CornerBlock * sx, top + CornerBlock * sy,
-            (w - 2 * CornerBlock) * sx, (h - 2 * CornerBlock) * sy);
-        var parsed = ParsePayload(data, inner);
-        if (parsed == null)
-            return null;
-
-        return new DecodedFrame
-        {
-            Data = parsed,
-            Outer = new WpfRect(left, top, w * sx, h * sy),
-            Inner = inner
-        };
-    }
-
-    private static bool IsDarkModule(byte[] gray, int cols, int rows, double x, double y)
-    {
-        var px = (int)Math.Floor(x);
-        var py = (int)Math.Floor(y);
-        if (px < 0 || py < 0 || px >= cols || py >= rows)
-            return false;
-        return gray[py * cols + px] < 128;
-    }
-
-    private static EditableObjectData? ParsePayload(byte[] data, WpfRect inner)
-    {
-        if (data.Length < 22)
-            return null;
-        if (data[0] != (byte)'S' || data[1] != (byte)'K' || data[2] != FormatVersion)
-            return null;
-        var kindValue = data[3];
-        if (kindValue > (byte)EditableObjectKind.Number)
-            return null;
-
-        var kind = (EditableObjectKind)kindValue;
-        var color = WpfColor.FromRgb(data[4], data[5], data[6]);
-        var thickness = data[7] == 0 ? 2 : data[7];
-        var arrowSize = data[8] == 0 ? 1.0 : data[8] / 100.0;
-        var fontSize = data[9] == 0 ? 32 : data[9];
-
-        var g0 = ReadUInt16(data, 10);
-        var g1 = ReadUInt16(data, 12);
-        var g2 = ReadUInt16(data, 14);
-        var g3 = ReadUInt16(data, 16);
-
-        var extraOffset = 18;
-        string text = string.Empty;
-        if (kind is EditableObjectKind.Text or EditableObjectKind.Number)
-        {
-            if (data.Length < extraOffset + 2)
-                return null;
-            var len = ReadUInt16(data, extraOffset);
-            extraOffset += 2;
-            if (data.Length < extraOffset + len + 4)
-                return null;
-            text = Encoding.UTF8.GetString(data, extraOffset, len);
-            extraOffset += len;
-        }
-
-        if (data.Length < extraOffset + 4)
-            return null;
-        var expectedCrc = (uint)(data[extraOffset] | (data[extraOffset + 1] << 8) |
-                                 (data[extraOffset + 2] << 16) | (data[extraOffset + 3] << 24));
-        var actualCrc = Crc32(data.Take(extraOffset).ToArray());
-        if (expectedCrc != actualCrc)
-            return null;
-
-        var obj = new EditableObjectData
-        {
-            Kind = kind,
-            Color = color,
-            Thickness = thickness,
-            ArrowSize = arrowSize,
-            FontSize = fontSize,
-            Text = text
-        };
-
-        if (kind is EditableObjectKind.Line or EditableObjectKind.Arrow)
-        {
-            obj.Start = new WpfPoint(
-                Denormalize(g0, inner.X, inner.Width),
-                Denormalize(g1, inner.Y, inner.Height));
-            obj.End = new WpfPoint(
-                Denormalize(g2, inner.X, inner.Width),
-                Denormalize(g3, inner.Y, inner.Height));
-            obj.Bounds = new WpfRect(
-                Math.Min(obj.Start.X, obj.End.X),
-                Math.Min(obj.Start.Y, obj.End.Y),
-                Math.Max(1, Math.Abs(obj.End.X - obj.Start.X)),
-                Math.Max(1, Math.Abs(obj.End.Y - obj.Start.Y)));
-        }
-        else
-        {
-            obj.Bounds = new WpfRect(
-                Denormalize(g0, inner.X, inner.Width),
-                Denormalize(g1, inner.Y, inner.Height),
-                Math.Max(1, Denormalize(g2, 0, inner.Width)),
-                Math.Max(1, Denormalize(g3, 0, inner.Height)));
-        }
-
-        return obj;
-    }
-
-    // ---------------------------------------------------------------- inpainting mask
-
-    private static void DrawFrameMask(Mat mask, DecodedFrame frame)
-    {
-        var outer = ToCvRect(frame.Outer, mask.Cols, mask.Rows);
-        var inner = ToCvRect(frame.Inner, mask.Cols, mask.Rows);
-        if (outer.Width <= 0 || outer.Height <= 0)
-            return;
-
-        Cv2.Rectangle(mask, outer, Scalar.All(255), -1);
-        if (inner.Width > 0 && inner.Height > 0)
-            Cv2.Rectangle(mask, inner, Scalar.All(0), -1);
-    }
-
-    private static CvRect ToCvRect(WpfRect rect, int width, int height)
-    {
-        var x = Math.Clamp((int)Math.Floor(rect.X), 0, Math.Max(0, width - 1));
-        var y = Math.Clamp((int)Math.Floor(rect.Y), 0, Math.Max(0, height - 1));
-        var r = Math.Clamp((int)Math.Ceiling(rect.Right), x + 1, width);
-        var b = Math.Clamp((int)Math.Ceiling(rect.Bottom), y + 1, height);
-        return new CvRect(x, y, r - x, b - y);
+        return mask;
     }
 
     private static void DrawObjectMask(Mat mask, EditableObjectData data)
@@ -872,8 +502,18 @@ public static class EditableFrameCodec
                 Cv2.Line(mask, ToCvPoint(data.Start), ToCvPoint(data.End), Scalar.All(255), thickness + 1);
                 break;
             case EditableObjectKind.Arrow:
-                DrawArrowMask(mask, data, thickness);
+            {
+                var pts = ArrowGeometryPoints(data);
+                if (pts.Head > 0)
+                {
+                    var lineThickness = (int)Math.Ceiling(data.Thickness) + 4;
+                    Cv2.Line(mask, ToCvPoint(data.Start), ToCvPoint(pts.LineEnd), Scalar.All(255), lineThickness);
+                    var poly = new[] { ToCvPoint(data.End), ToCvPoint(pts.P2), ToCvPoint(pts.P3) };
+                    Cv2.FillPoly(mask, new[] { poly }, Scalar.All(255));
+                    Cv2.Polylines(mask, new[] { poly }, true, Scalar.All(255), 3);
+                }
                 break;
+            }
             case EditableObjectKind.Rectangle:
             {
                 var r = ToCvRect(data.Bounds, mask.Cols, mask.Rows);
@@ -899,93 +539,1633 @@ public static class EditableFrameCodec
                 break;
             }
             case EditableObjectKind.Text:
-                DrawTextMask(mask, data);
+            {
+                var r = ToCvRect(data.Bounds, mask.Cols, mask.Rows);
+                Cv2.Rectangle(mask, r, Scalar.All(255), -1);
                 break;
+            }
         }
     }
 
-    private static void DrawArrowMask(Mat mask, EditableObjectData data, int thickness)
+    private static CvRect ToCvRect(WpfRect rect, int width, int height)
     {
-        var vector = data.End - data.Start;
-        var length = vector.Length;
-        if (length < 0.01)
-            return;
-        var direction = vector / length;
-        var perpendicular = new Vector(-direction.Y, direction.X);
-        var head = Math.Min(Math.Max(11, data.Thickness * 4.5) * Math.Max(0.5, data.ArrowSize),
-            Math.Max(2, length * 0.9));
-        var lineEnd = data.End - direction * (head * 0.55);
-
-        Cv2.Line(mask, ToCvPoint(data.Start), ToCvPoint(lineEnd), Scalar.All(255), thickness + 1);
-
-        var p1 = data.End;
-        var p2 = data.End - direction * head + perpendicular * (head * 0.45);
-        var p3 = data.End - direction * head - perpendicular * (head * 0.45);
-        var pts = new[] { ToCvPoint(p1), ToCvPoint(p2), ToCvPoint(p3) };
-        Cv2.FillPoly(mask, new[] { pts }, Scalar.All(255));
-        Cv2.Polylines(mask, new[] { pts }, true, Scalar.All(255), Math.Max(2, thickness));
-    }
-
-    private static void DrawTextMask(Mat mask, EditableObjectData data)
-    {
-        var w = Math.Max(1, (int)Math.Ceiling(data.Bounds.Width));
-        var h = Math.Max(1, (int)Math.Ceiling(data.Bounds.Height));
-        if (w > 4000 || h > 4000)
-            return;
-
-        try
-        {
-            var visual = new DrawingVisual();
-            using (var dc = visual.RenderOpen())
-            {
-                dc.DrawRectangle(Brushes.Black, null, new WpfRect(0, 0, w, h));
-                var typeface = new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal,
-                    FontWeights.Normal, FontStretches.Normal);
-                var formatted = new FormattedText(data.Text ?? string.Empty, CultureInfo.InvariantCulture,
-                    FlowDirection.LeftToRight, typeface, Math.Max(1, data.FontSize), Brushes.White, 1.0);
-                formatted.MaxTextWidth = Math.Max(1, data.Bounds.Width);
-                dc.DrawText(formatted, new WpfPoint(0, 0));
-            }
-
-            var bitmap = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
-            bitmap.Render(visual);
-            var stride = w * 4;
-            var pixels = new byte[stride * h];
-            bitmap.CopyPixels(pixels, stride, 0);
-
-            var left = (int)Math.Round(data.Bounds.X);
-            var top = (int)Math.Round(data.Bounds.Y);
-            for (var y = 0; y < h; y++)
-            {
-                var my = top + y;
-                if (my < 0 || my >= mask.Rows)
-                    continue;
-                for (var x = 0; x < w; x++)
-                {
-                    var mx = left + x;
-                    if (mx < 0 || mx >= mask.Cols)
-                        continue;
-                    var idx = y * stride + x * 4;
-                    var lum = (pixels[idx] + pixels[idx + 1] + pixels[idx + 2]) / 3;
-                    if (lum > 40)
-                        mask.Set<byte>(my, mx, 255);
-                }
-            }
-        }
-        catch
-        {
-            var r = ToCvRect(data.Bounds, mask.Cols, mask.Rows);
-            Cv2.Rectangle(mask, r, Scalar.All(255), -1);
-        }
+        var x = Math.Clamp((int)Math.Floor(rect.X), 0, Math.Max(0, width - 1));
+        var y = Math.Clamp((int)Math.Floor(rect.Y), 0, Math.Max(0, height - 1));
+        var r = Math.Clamp((int)Math.Ceiling(rect.Right), x + 1, width);
+        var b = Math.Clamp((int)Math.Ceiling(rect.Bottom), y + 1, height);
+        return new CvRect(x, y, r - x, b - y);
     }
 
     private static CvPoint ToCvPoint(WpfPoint point) =>
         new((int)Math.Round(point.X), (int)Math.Round(point.Y));
 
-    private static void DilateMask(Mat mask)
+    // ---------------------------------------------------------------- analyze
+
+    private sealed class AnalysisContext
     {
-        using var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new CvSize(3, 3));
-        Cv2.Dilate(mask, mask, kernel, iterations: 1);
+        public List<EditableObjectData> Objects { get; } = new();
+        public List<WpfRect> Occupied { get; } = new();
+        public double? Scale { get; set; }
+        public string Diagnostic { get; set; } = string.Empty;
+    }
+
+    private sealed class ColorMasks : IDisposable
+    {
+        public Mat[] Masks { get; }
+        public byte[][] MaskBytes { get; }
+
+        public ColorMasks(Mat[] masks, byte[][] maskBytes)
+        {
+            Masks = masks;
+            MaskBytes = maskBytes;
+        }
+
+        public void Dispose()
+        {
+            foreach (var mask in Masks)
+                mask.Dispose();
+        }
+    }
+
+    private static byte[] ExtractBytes(Mat mat)
+    {
+        var rows = mat.Rows;
+        var cols = mat.Cols;
+        var channels = mat.Channels();
+        var rowBytes = cols * channels;
+        var result = new byte[rows * rowBytes];
+        var step = (int)mat.Step();
+        if (mat.IsContinuous())
+        {
+            Marshal.Copy(mat.Data, result, 0, result.Length);
+            return result;
+        }
+
+        for (var y = 0; y < rows; y++)
+            Marshal.Copy(IntPtr.Add(mat.Data, y * step), result, y * rowBytes, rowBytes);
+        return result;
+    }
+
+    private static ColorMasks BuildColorMasks(byte[] bgrBytes, int width, int height)
+    {
+        var masks = new Mat[Palette.Length];
+        var maskBytes = new byte[Palette.Length][];
+        for (var i = 0; i < masks.Length; i++)
+        {
+            masks[i] = new Mat(height, width, MatType.CV_8UC1, Scalar.All(0));
+            maskBytes[i] = new byte[width * height];
+        }
+
+        var thresholds = new int[Palette.Length];
+        for (var i = 0; i < thresholds.Length; i++)
+        {
+            thresholds[i] = i == 1 ? 8 : i == 8 ? 26 : 70;
+        }
+
+        var total = width * height;
+        for (var p = 0; p < total; p++)
+        {
+            int b = bgrBytes[p * 3];
+            int g = bgrBytes[p * 3 + 1];
+            int r = bgrBytes[p * 3 + 2];
+            var best = -1;
+            var bestDist = int.MaxValue;
+            for (var c = 0; c < PaletteBgr.Length; c++)
+            {
+                int db = b - PaletteBgr[c][0];
+                int dg = g - PaletteBgr[c][1];
+                int dr = r - PaletteBgr[c][2];
+                var dist = db * db + dg * dg + dr * dr;
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    best = c;
+                }
+            }
+
+            if (best < 0)
+                continue;
+            var threshold = thresholds[best];
+            if (bestDist > threshold * threshold)
+                continue;
+            maskBytes[best][p] = 255;
+            masks[best].Set<byte>(p / width, p % width, 255);
+        }
+
+        return new ColorMasks(masks, maskBytes);
+    }
+
+    private static Mat BuildLooseMask(byte[] bgrBytes, int width, int height, int colorIndex, int threshold)
+    {
+        var mask = new Mat(height, width, MatType.CV_8UC1, Scalar.All(0));
+        var target = PaletteBgr[colorIndex];
+        var thr2 = threshold * threshold;
+        var total = width * height;
+        for (var p = 0; p < total; p++)
+        {
+            int db = bgrBytes[p * 3] - target[0];
+            int dg = bgrBytes[p * 3 + 1] - target[1];
+            int dr = bgrBytes[p * 3 + 2] - target[2];
+            if (db * db + dg * dg + dr * dr <= thr2)
+                mask.Set<byte>(p / width, p % width, 255);
+        }
+
+        return mask;
+    }
+
+    private static WpfColor ResolveColor(byte[] bgrBytes, int width, ComponentData comp, int fallbackIndex)
+    {
+        if (comp.Pixels.Count == 0)
+            return Palette[fallbackIndex];
+        var counts = new int[Palette.Length];
+        double sr = 0, sg = 0, sb = 0;
+        foreach (var p in comp.Pixels)
+        {
+            var idx = (p.Y * width + p.X) * 3;
+            int b = bgrBytes[idx];
+            int g = bgrBytes[idx + 1];
+            int r = bgrBytes[idx + 2];
+            sb += b;
+            sg += g;
+            sr += r;
+
+            var best = -1;
+            var bestDist = int.MaxValue;
+            for (var i = 0; i < Palette.Length; i++)
+            {
+                var c = Palette[i];
+                var dr = r - c.R;
+                var dg = g - c.G;
+                var db = b - c.B;
+                var dist = dr * dr + dg * dg + db * db;
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    best = i;
+                }
+            }
+
+            if (best >= 0 && bestDist <= 55 * 55)
+                counts[best]++;
+        }
+
+        var bestIndex = -1;
+        var bestCount = 0;
+        for (var i = 0; i < counts.Length; i++)
+        {
+            if (counts[i] > bestCount)
+            {
+                bestCount = counts[i];
+                bestIndex = i;
+            }
+        }
+
+        if (bestIndex >= 0)
+            return Palette[bestIndex];
+
+        var n = comp.Pixels.Count;
+        var pr = (int)Math.Round(sr / n);
+        var pg = (int)Math.Round(sg / n);
+        var pb = (int)Math.Round(sb / n);
+        var index = fallbackIndex;
+        var minDist = int.MaxValue;
+        for (var i = 0; i < Palette.Length; i++)
+        {
+            var c = Palette[i];
+            var dr = pr - c.R;
+            var dg = pg - c.G;
+            var db = pb - c.B;
+            var dist = dr * dr + dg * dg + db * db;
+            if (dist < minDist)
+            {
+                minDist = dist;
+                index = i;
+            }
+        }
+
+        return Palette[index];
+    }
+
+    private sealed class ShapeComponent
+    {
+        public EditableObjectKind? Kind { get; set; }
+        public EditableObjectData? Data { get; set; }
+        public double Module { get; set; }
+    }
+
+    private static AnalysisContext Analyze(Mat gray, Mat bgr, int width, int height, bool diagnose)
+    {
+        var ctx = new AnalysisContext();
+        var diag = new System.Text.StringBuilder();
+        using var bgrClone = bgr.Clone();
+        var bgrBytes = ExtractBytes(bgrClone);
+        var grayBytes = ExtractBytes(gray);
+
+        // Pass 1: геометрические фигуры, стрелки, линии, номера.
+        using (var colorMasks = BuildColorMasks(bgrBytes, width, height))
+        {
+            foreach (var colorIndex in ColorOrder)
+            {
+                var strictMask = colorMasks.Masks[colorIndex];
+                var labels = new Mat();
+                var stats = new Mat();
+                var centroids = new Mat();
+                var connectivity = colorIndex == 1 ? PixelConnectivity.Connectivity4 : PixelConnectivity.Connectivity8;
+                var workMask = strictMask;
+                Mat? dilated = null;
+                Mat? looseMask = null;
+                var ringMaskSource = strictMask;
+                if (colorIndex != 1 && colorIndex != 8)
+                {
+                    looseMask = BuildLooseMask(bgrBytes, width, height, colorIndex, 125);
+                    dilated = new Mat();
+                    using var dilateKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new CvSize(3, 3));
+                    Cv2.Dilate(looseMask, dilated, dilateKernel, iterations: 1);
+                    workMask = dilated;
+                    ringMaskSource = looseMask;
+                    connectivity = PixelConnectivity.Connectivity8;
+                }
+
+                var count = Cv2.ConnectedComponentsWithStats(workMask, labels, stats, centroids, connectivity);
+                using (labels)
+                using (stats)
+                using (centroids)
+                {
+                    for (var label = 1; label < count; label++)
+                    {
+                        var bx = stats.At<int>(label, 0);
+                        var by = stats.At<int>(label, 1);
+                        var bw = stats.At<int>(label, 2);
+                        var bh = stats.At<int>(label, 3);
+                        var area = stats.At<int>(label, 4);
+                        if (area < 6 || bw <= 2 || bh <= 2)
+                            continue;
+                        if ((long)area > (long)width * height * 0.45)
+                            continue;
+                        if ((bx <= 1 || by <= 1 || bx + bw >= width - 1 || by + bh >= height - 1) &&
+                            area > 4000)
+                            continue;
+                        var ccx = bx + bw / 2.0;
+                        var ccy = by + bh / 2.0;
+                        if (ctx.Occupied.Any(r => r.Contains(ccx, ccy)))
+                            continue;
+
+                        var ring = VerifyRing(bgrBytes, width, height, labels, strictMask, label,
+                            bx, by, bw, bh);
+                        if (ring == null)
+                            continue;
+                        // Одиночная клетка шахматки не может быть элементом.
+                        if (bw <= ring.Scale * 1.5 && bh <= ring.Scale * 1.5)
+                            continue;
+
+                        var comp = BuildComponent(labels, strictMask, label, bx, by, bw, bh);
+                        var compLoose = looseMask != null
+                            ? BuildComponent(labels, looseMask, label, bx, by, bw, bh)
+                            : null;
+                        var result = ReconstructShape(comp, compLoose, ring, colorIndex, bgrBytes, grayBytes,
+                            width, height, colorMasks.MaskBytes);
+                        if (result == null)
+                            continue;
+
+                        if (result.Data != null && !IsPlausibleShape(result.Data, ring.Scale))
+                            continue;
+
+                        if (result.Kind != null && result.Data != null)
+                        {
+                            ctx.Objects.Add(result.Data);
+                            ctx.Occupied.Add(Inflate(result.Data.Bounds, Math.Max(8, ring.Scale * 4)));
+                            if (ctx.Scale == null)
+                                ctx.Scale = ring.Scale / 3.0;
+                        }
+                    }
+                }
+
+                dilated?.Dispose();
+                looseMask?.Dispose();
+            }
+        }
+
+        // Pass 2: текст пиксельным шрифтом.
+        using (var colorMasks = BuildColorMasks(bgrBytes, width, height))
+        {
+            foreach (var colorIndex in ColorOrder)
+            {
+                var mask = colorMasks.Masks[colorIndex];
+                var labels = new Mat();
+                var stats = new Mat();
+                var centroids = new Mat();
+                var connectivity = colorIndex == 1 ? PixelConnectivity.Connectivity4 : PixelConnectivity.Connectivity8;
+                var count = Cv2.ConnectedComponentsWithStats(mask, labels, stats, centroids, connectivity);
+                using (labels)
+                using (stats)
+                using (centroids)
+                {
+                    var anchors = new List<(int Label, int X, int Y, int W, int H, int Area)>();
+                    for (var label = 1; label < count; label++)
+                    {
+                        var bx = stats.At<int>(label, 0);
+                        var by = stats.At<int>(label, 1);
+                        var bw = stats.At<int>(label, 2);
+                        var bh = stats.At<int>(label, 3);
+                        var area = stats.At<int>(label, 4);
+                        if (area < 2)
+                            continue;
+                        if (bw < 1 || bh < 1 || area > width * height * 0.1)
+                            continue;
+                        var cx = bx + bw / 2.0;
+                        var cy = by + bh / 2.0;
+                        if (ctx.Occupied.Any(r => r.Contains(cx, cy)))
+                            continue;
+                        anchors.Add((label, bx, by, bw, bh, area));
+                    }
+
+                    anchors.Sort((a, b) => b.Area.CompareTo(a.Area));
+                    var tried = 0;
+                    foreach (var anchor in anchors)
+                    {
+                        if (tried >= 60)
+                            break;
+                        if (ctx.Occupied.Any(r => r.Contains(anchor.X + anchor.W / 2.0, anchor.Y + anchor.H / 2.0)))
+                            continue;
+                        tried++;
+                        var text = TryDecodeText(colorMasks.MaskBytes[colorIndex], bgrBytes, width, height,
+                            anchor.X, anchor.Y, anchor.W, anchor.H, colorIndex, ctx.Scale);
+                        if (text == null)
+                            continue;
+                        ctx.Objects.Add(text);
+                        ctx.Occupied.Add(Inflate(text.Bounds, 6));
+                    }
+                }
+            }
+        }
+
+        if (diagnose)
+            diag.Append($"objects={ctx.Objects.Count}");
+        ctx.Diagnostic = diag.ToString();
+        return ctx;
+    }
+
+    // ---------------------------------------------------------------- ring verification
+
+    private sealed class RingInfo
+    {
+        public double Scale { get; set; }
+        public double PhaseX { get; set; }
+        public double PhaseY { get; set; }
+        public double Score { get; set; }
+        public double Purity { get; set; }
+    }
+
+    private static sbyte FrameSign(byte[] bgr, int pixelIndex)
+    {
+        var idx = pixelIndex * 3;
+        int b = bgr[idx];
+        int g = bgr[idx + 1];
+        int r = bgr[idx + 2];
+        var avg = (b + g + r) / 3;
+        var max = Math.Max(b, Math.Max(g, r));
+        var min = Math.Min(b, Math.Min(g, r));
+        var spread = max - min;
+        if (avg < 95 && spread < 90)
+            return -1;
+        if (avg > 150 && spread < 45)
+            return 1;
+        return 0;
+    }
+
+    private static RingInfo? VerifyRing(byte[] bgrBytes, int width, int height, Mat labels, Mat groupMask,
+        int label, int bx, int by, int bw, int bh)
+    {
+        const int pad = 12;
+        var x0 = Math.Max(0, bx - pad);
+        var y0 = Math.Max(0, by - pad);
+        var x1 = Math.Min(width, bx + bw + pad);
+        var y1 = Math.Min(height, by + bh + pad);
+        var roiW = x1 - x0;
+        var roiH = y1 - y0;
+        if (roiW <= 0 || roiH <= 0)
+            return null;
+
+        using var compMask = new Mat(roiH, roiW, MatType.CV_8UC1, Scalar.All(0));
+        using var roiLabels = new Mat(labels, new CvRect(x0, y0, roiW, roiH));
+        var labelBytes = new byte[roiW * roiH * 4];
+        var labelsContinuous = roiLabels.IsContinuous() ? roiLabels : roiLabels.Clone();
+        Marshal.Copy(labelsContinuous.Data, labelBytes, 0, labelBytes.Length);
+        if (!ReferenceEquals(labelsContinuous, roiLabels))
+            labelsContinuous.Dispose();
+        using var roiStrict = new Mat(groupMask, new CvRect(x0, y0, roiW, roiH));
+        var strictBytesRoi = ExtractBytes(roiStrict);
+
+        var compBytes = new byte[roiW * roiH];
+        for (var y = 0; y < roiH; y++)
+        for (var x = 0; x < roiW; x++)
+        {
+            var idx = y * roiW + x;
+            var value = BitConverter.ToInt32(labelBytes, idx * 4);
+            if (value == label && strictBytesRoi[idx] != 0)
+            {
+                compBytes[idx] = 255;
+                compMask.Set<byte>(y, x, 255);
+            }
+        }
+
+        using var normalFilled = new Mat(roiH, roiW, MatType.CV_8UC1, Scalar.All(0));
+        using (var closedMask = new Mat())
+        using (var closeKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new CvSize(3, 3)))
+        {
+            Cv2.MorphologyEx(compMask, closedMask, MorphTypes.Close, closeKernel);
+            Cv2.FindContours(closedMask, out CvPoint[][] compContours, out _,
+                RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+            if (compContours.Length > 0)
+                Cv2.DrawContours(normalFilled, compContours, -1, Scalar.All(255), -1);
+        }
+
+        using var hullFilled = new Mat(roiH, roiW, MatType.CV_8UC1, Scalar.All(0));
+        var localPoints = new List<CvPoint>();
+        for (var y = 0; y < roiH; y++)
+        for (var x = 0; x < roiW; x++)
+        {
+            if (compBytes[y * roiW + x] != 0)
+                localPoints.Add(new CvPoint(x, y));
+        }
+
+        if (localPoints.Count >= 3)
+        {
+            var pointsArr = localPoints.ToArray();
+            var hull = Cv2.ConvexHull(pointsArr);
+            if (hull.Length >= 3)
+                Cv2.FillPoly(hullFilled, new[] { hull }, Scalar.All(255));
+        }
+
+        var normalArea = Cv2.CountNonZero(normalFilled);
+        var hullArea = Cv2.CountNonZero(hullFilled);
+        var compPixels = compBytes.Count(b => b != 0);
+        var useHull = hullArea > 0 && normalArea < hullArea * 0.65 &&
+                      hullArea - compPixels > 0.25 * roiW * roiH;
+        using var filled = useHull ? hullFilled.Clone() : normalFilled.Clone();
+
+        using var inv = new Mat();
+        Cv2.BitwiseNot(filled, inv);
+        using var dist = new Mat();
+        Cv2.DistanceTransform(inv, dist, DistanceTypes.L2, DistanceTransformMasks.Mask3);
+
+        var distBytes = ExtractFloatBytes(dist);
+
+        var samples = new List<(double X, double Y, double Dist, sbyte Sign)>();
+        var maxDist = 10.0;
+        for (var y = 0; y < roiH; y++)
+        for (var x = 0; x < roiW; x++)
+        {
+            var idx = y * roiW + x;
+            if (compBytes[idx] != 0)
+                continue;
+            var d = distBytes[idx];
+            if (d > maxDist || d <= 0.2)
+                continue;
+            var gx = x0 + x;
+            var gy = y0 + y;
+            var sign = FrameSign(bgrBytes, gy * width + gx);
+            samples.Add((gx + 0.5, gy + 0.5, d, sign));
+        }
+
+        if (samples.Count < 30)
+            return null;
+
+        var coarseScales = new List<double>();
+        for (var s = 1.5; s <= 5.61; s += 0.05)
+            coarseScales.Add(Math.Round(s, 3));
+
+        var centerX = bx + bw / 2.0;
+        var centerY = by + bh / 2.0;
+
+        RingInfo? TryWithOffset(double minOffset)
+        {
+            var best = EvaluateScales(samples, coarseScales, 8, null, minOffset);
+            if (best == null)
+                return null;
+            var refined = new List<double>();
+            for (var s = best.Scale - 0.16; s <= best.Scale + 0.161; s += 0.01)
+                if (s >= 1.3)
+                    refined.Add(s);
+            var fine = EvaluateScales(samples, refined, 12, best, minOffset);
+            if (fine == null)
+                return null;
+            var micro = new List<double>();
+            for (var s = fine.Scale - 0.03; s <= fine.Scale + 0.031; s += 0.003)
+                if (s >= 1.3)
+                    micro.Add(s);
+            var microResult = EvaluateScales(samples, micro, 12, fine, minOffset);
+            if (microResult != null && microResult.Score > fine.Score)
+                fine = microResult;
+            return fine;
+        }
+
+        var result = TryWithOffset(0);
+        var acceptScore = result == null ? 2.0 : result.Scale < 1.85 ? 0.42 : result.Scale < 2.1 ? 0.60 : 0.72;
+        if (result == null || result.Score < acceptScore || result.Purity < 0.35 ||
+            !HasDirectionalCoverage(samples, result, 0, centerX, centerY))
+        {
+            var compArea = compBytes.Count(b => b != 0);
+            var fill = compArea / (double)Math.Max(1, bw * bh);
+            var aspect = bw / (double)Math.Max(1, bh);
+            if (fill > 0.45 && aspect is > 0.7 and < 1.4)
+            {
+                var borderOffset = Math.Max(0, 0.05 * Math.Max(bw, bh) + 0.2);
+                var numberResult = TryWithOffset(borderOffset);
+                if (numberResult != null)
+                {
+                    var numberAccept = numberResult.Scale < 1.85 ? 0.35 : 0.50;
+                    if (numberResult.Score >= numberAccept && numberResult.Purity >= 0.35 &&
+                        HasDirectionalCoverage(samples, numberResult, borderOffset, centerX, centerY))
+                        return numberResult;
+                }
+            }
+
+            return null;
+        }
+
+        return result;
+    }
+
+    private static bool HasDirectionalCoverage(List<(double X, double Y, double Dist, sbyte Sign)> samples,
+        RingInfo info, double minOffset, double centerX, double centerY)
+    {
+        var s = info.Scale;
+        var limit = minOffset + 1.12 * s + 0.25;
+        var minLimit = minOffset + 0.2;
+        var sums = new double[4];
+        var counts = new int[4];
+        foreach (var sample in samples)
+        {
+            if (sample.Dist <= minLimit || sample.Dist > limit || sample.Sign == 0)
+                continue;
+            var quadrant = (sample.X >= centerX ? 1 : 0) + (sample.Y >= centerY ? 2 : 0);
+            var cx = (int)Math.Floor((sample.X + info.PhaseX) / s);
+            var cy = (int)Math.Floor((sample.Y + info.PhaseY) / s);
+            var pattern = ((cx + cy) & 1) == 0 ? -1 : 1;
+            sums[quadrant] += sample.Sign * pattern;
+            counts[quadrant]++;
+        }
+
+        var goodQuadrants = 0;
+        for (var q = 0; q < 4; q++)
+        {
+            var score = counts[q] > 0 ? sums[q] / counts[q] : 0;
+            if (counts[q] >= 2 && score >= 0.35)
+                goodQuadrants++;
+        }
+
+        return goodQuadrants >= 3;
+    }
+
+    private static float[] ExtractFloatBytes(Mat mat)
+    {
+        var rows = mat.Rows;
+        var cols = mat.Cols;
+        var result = new float[rows * cols];
+        var step = (int)mat.Step();
+        for (var y = 0; y < rows; y++)
+        {
+            Marshal.Copy(IntPtr.Add(mat.Data, y * step), result, y * cols, cols);
+        }
+
+        return result;
+    }
+
+    private static RingInfo? EvaluateScales(List<(double X, double Y, double Dist, sbyte Sign)> allSamples,
+        List<double> scales, int phaseSteps, RingInfo? near, double minOffset)
+    {
+        RingInfo? best = null;
+        foreach (var s in scales)
+        {
+            var minLimit = minOffset + 0.2;
+            var limit = minOffset + 1.12 * s + 0.25;
+            var total = 0;
+            var pure = 0;
+            var dark = 0;
+            var points = new List<(double X, double Y, sbyte Sign)>();
+            foreach (var sample in allSamples)
+            {
+                if (sample.Dist > limit || sample.Dist <= minLimit)
+                    continue;
+                total++;
+                if (sample.Sign == 0)
+                    continue;
+                pure++;
+                if (sample.Sign < 0)
+                    dark++;
+                points.Add((sample.X, sample.Y, sample.Sign));
+            }
+
+            if (points.Count < 16 || total == 0)
+                continue;
+            var purity = pure / (double)total;
+            var darkFraction = dark / (double)pure;
+            if (purity < 0.40 || darkFraction < 0.10 || darkFraction > 0.90)
+                continue;
+
+            // Прореживаем точки для скорости.
+            var step = Math.Max(1, points.Count / 90);
+            var subset = new List<(double X, double Y, sbyte Sign)>();
+            for (var i = 0; i < points.Count; i += step)
+                subset.Add(points[i]);
+
+            var period = 2 * s;
+            double px0, px1, py0, py1;
+            if (near == null)
+            {
+                px0 = 0;
+                py0 = 0;
+                px1 = 0;
+                py1 = 0;
+            }
+            else
+            {
+                px0 = near.PhaseX - s * 0.35;
+                px1 = near.PhaseX + s * 0.35;
+                py0 = near.PhaseY - s * 0.35;
+                py1 = near.PhaseY + s * 0.35;
+            }
+
+            double bestScore = -2;
+            double bestPx = 0, bestPy = 0;
+            if (near != null)
+            {
+                for (var ix = 0; ix <= 6; ix++)
+                {
+                    var px = px0 + (px1 - px0) * ix / 6.0;
+                    for (var iy = 0; iy <= 6; iy++)
+                    {
+                        var py = py0 + (py1 - py0) * iy / 6.0;
+                        var score = ScorePhase(subset, s, px, py);
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestPx = px;
+                            bestPy = py;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                for (var ix = 0; ix < phaseSteps; ix++)
+                {
+                    var px = period * ix / phaseSteps;
+                    for (var iy = 0; iy < phaseSteps; iy++)
+                    {
+                        var py = period * iy / phaseSteps;
+                        var score = ScorePhase(subset, s, px, py);
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestPx = px;
+                            bestPy = py;
+                        }
+                    }
+                }
+            }
+
+            if (best == null || bestScore > best.Score)
+            {
+                best = new RingInfo
+                {
+                    Scale = s,
+                    PhaseX = bestPx,
+                    PhaseY = bestPy,
+                    Score = bestScore,
+                    Purity = purity
+                };
+            }
+        }
+
+        return best;
+    }
+
+    private static double ScorePhase(List<(double X, double Y, sbyte Sign)> points, double s, double px, double py)
+    {
+        var sum = 0.0;
+        foreach (var p in points)
+        {
+            var cx = (int)Math.Floor((p.X + px) / s);
+            var cy = (int)Math.Floor((p.Y + py) / s);
+            var pattern = ((cx + cy) & 1) == 0 ? -1 : 1;
+            sum += p.Sign * pattern;
+        }
+
+        return sum / points.Count;
+    }
+
+    // ---------------------------------------------------------------- shape reconstruction
+
+    private sealed class ComponentData
+    {
+        public int X0 { get; init; }
+        public int Y0 { get; init; }
+        public int W { get; init; }
+        public int H { get; init; }
+        public List<(int X, int Y)> Pixels { get; init; } = new();
+        public List<float> PixelDistances { get; init; } = new();
+        public int MinX { get; set; }
+        public int MinY { get; set; }
+        public int MaxX { get; set; }
+        public int MaxY { get; set; }
+        public double MaxDist { get; set; }
+        public bool HasHole { get; set; }
+    }
+
+    private static bool IsPlausibleShape(EditableObjectData data, double module)
+    {
+        switch (data.Kind)
+        {
+            case EditableObjectKind.Line:
+            case EditableObjectKind.Arrow:
+                return (data.End - data.Start).Length >= Math.Max(10, module * 7.0);
+            case EditableObjectKind.Rectangle:
+            case EditableObjectKind.Ellipse:
+                return data.Bounds.Width >= Math.Max(4, module * 1.8) &&
+                       data.Bounds.Height >= Math.Max(4, module * 1.8);
+            case EditableObjectKind.Number:
+                return data.Bounds.Width >= Math.Max(10, module * 3.0) &&
+                       data.Bounds.Height >= Math.Max(10, module * 3.0);
+            default:
+                return true;
+        }
+    }
+
+    private static ComponentData BuildComponent(Mat labels, Mat strictMask, int label,
+        int bx, int by, int bw, int bh)
+    {
+        var x0 = bx;
+        var y0 = by;
+        var w = bw;
+        var h = bh;
+        using var roi = new Mat(labels, new CvRect(x0, y0, w, h));
+        var continuous = roi.IsContinuous() ? roi : roi.Clone();
+        var bytes = new byte[w * h * 4];
+        Marshal.Copy(continuous.Data, bytes, 0, bytes.Length);
+        if (!ReferenceEquals(continuous, roi))
+            continuous.Dispose();
+        using var strictRoi = new Mat(strictMask, new CvRect(x0, y0, w, h));
+        var strictBytes = ExtractBytes(strictRoi);
+
+        var comp = new ComponentData
+        {
+            X0 = x0,
+            Y0 = y0,
+            W = w,
+            H = h,
+            MinX = int.MaxValue,
+            MinY = int.MaxValue,
+            MaxX = int.MinValue,
+            MaxY = int.MinValue
+        };
+
+        using var mask = new Mat(h, w, MatType.CV_8UC1, Scalar.All(0));
+        for (var y = 0; y < h; y++)
+        for (var x = 0; x < w; x++)
+        {
+            var idx = y * w + x;
+            var value = BitConverter.ToInt32(bytes, idx * 4);
+            if (value != label || strictBytes[idx] == 0)
+                continue;
+            var gx = x0 + x;
+            var gy = y0 + y;
+            comp.Pixels.Add((gx, gy));
+            if (gx < comp.MinX) comp.MinX = gx;
+            if (gy < comp.MinY) comp.MinY = gy;
+            if (gx > comp.MaxX) comp.MaxX = gx;
+            if (gy > comp.MaxY) comp.MaxY = gy;
+            mask.Set<byte>(y, x, 255);
+        }
+
+        if (comp.Pixels.Count == 0)
+            return comp;
+
+        using (var padded = new Mat(h + 4, w + 4, MatType.CV_8UC1, Scalar.All(0)))
+        {
+            foreach (var p in comp.Pixels)
+                padded.Set<byte>(p.Y - y0 + 2, p.X - x0 + 2, 255);
+            using var dist = new Mat();
+            Cv2.DistanceTransform(padded, dist, DistanceTypes.L2, DistanceTransformMasks.Mask3);
+            var pw = w + 4;
+            var singles = ExtractFloatBytes(dist);
+            var max = 0.0;
+            foreach (var v in singles)
+            {
+                if (v > max)
+                    max = v;
+            }
+
+            comp.MaxDist = max;
+            foreach (var p in comp.Pixels)
+            {
+                var idx = (p.Y - y0 + 2) * pw + (p.X - x0 + 2);
+                comp.PixelDistances.Add(idx >= 0 && idx < singles.Length ? singles[idx] : 0f);
+            }
+        }
+
+        try
+        {
+            var local = comp.Pixels.Select(p => new CvPoint(p.X - x0, p.Y - y0)).ToArray();
+            var hull = Cv2.ConvexHull(local);
+            var hullArea = Math.Abs(Cv2.ContourArea(hull));
+            var holeArea = Math.Max(0, hullArea - comp.Pixels.Count);
+            comp.HasHole = holeArea > Math.Max(30, 0.15 * w * h);
+        }
+        catch
+        {
+            comp.HasHole = false;
+        }
+
+        return comp;
+    }
+
+    private static (double Cx, double Cy, double Ux, double Uy, double MinU, double MaxU, double MaxAbsV)
+        Pca(ComponentData comp)
+    {
+        double sx = 0, sy = 0;
+        foreach (var p in comp.Pixels)
+        {
+            sx += p.X + 0.5;
+            sy += p.Y + 0.5;
+        }
+
+        var n = comp.Pixels.Count;
+        var cx = sx / n;
+        var cy = sy / n;
+        double xx = 0, xy = 0, yy = 0;
+        foreach (var p in comp.Pixels)
+        {
+            var dx = p.X + 0.5 - cx;
+            var dy = p.Y + 0.5 - cy;
+            xx += dx * dx;
+            xy += dx * dy;
+            yy += dy * dy;
+        }
+
+        var angle = 0.5 * Math.Atan2(2 * xy, xx - yy);
+        var ux = Math.Cos(angle);
+        var uy = Math.Sin(angle);
+        var vx = -uy;
+        var vy = ux;
+        double minU = double.MaxValue, maxU = double.MinValue, maxAbsV = 0;
+        foreach (var p in comp.Pixels)
+        {
+            var dx = p.X + 0.5 - cx;
+            var dy = p.Y + 0.5 - cy;
+            var u = dx * ux + dy * uy;
+            var v = dx * vx + dy * vy;
+            if (u < minU) minU = u;
+            if (u > maxU) maxU = u;
+            if (Math.Abs(v) > maxAbsV) maxAbsV = Math.Abs(v);
+        }
+
+        return (cx, cy, ux, uy, minU, maxU, maxAbsV);
+    }
+
+    private static ShapeComponent? ReconstructShape(ComponentData comp, ComponentData? compLoose,
+        RingInfo ring, int colorIndex, byte[] bgrBytes, byte[] grayBytes, int width, int height,
+        byte[][] maskBytes)
+    {
+        if (comp.Pixels.Count == 0)
+            return null;
+
+        var color = ResolveColor(bgrBytes, width, compLoose ?? comp, colorIndex);
+        var s = ring.Scale;
+        var area = comp.Pixels.Count;
+        var bboxW = comp.MaxX - comp.MinX + 1;
+        var bboxH = comp.MaxY - comp.MinY + 1;
+        var fillRatio = area / (double)(bboxW * bboxH);
+        var pca = Pca(comp);
+
+        // Номер: заполненный круг (с выколотыми белыми цифрами).
+        var numComp = compLoose != null && compLoose.Pixels.Count > comp.Pixels.Count ? compLoose : comp;
+        var numW = numComp.MaxX - numComp.MinX + 1;
+        var numH = numComp.MaxY - numComp.MinY + 1;
+        var aspect = numW / (double)Math.Max(1, numH);
+        var numFill = numComp.Pixels.Count / (double)Math.Max(1, numW * numH);
+        if (aspect is > 0.7 and < 1.4 && numFill > 0.42 &&
+            numComp.MaxDist > Math.Max(5.5, s * 2.2))
+        {
+            var number = DecodeNumber(numComp, color, numW, numH, s, bgrBytes, grayBytes, width, height);
+            if (number != null)
+                return new ShapeComponent { Kind = EditableObjectKind.Number, Data = number, Module = s };
+        }
+
+        if (comp.HasHole)
+        {
+            // Замкнутая фигура: прямоугольник или эллипс.
+            var cornerOccupied = CountOccupiedCorners(comp, bboxW, bboxH);
+            if (cornerOccupied >= 3)
+            {
+                var rectThickness = EstimateRectThickness(comp);
+                var bounds = new WpfRect(comp.MinX, comp.MinY, bboxW, bboxH);
+                var data = new EditableObjectData
+                {
+                    Kind = EditableObjectKind.Rectangle,
+                    Color = color,
+                    Thickness = rectThickness,
+                    Bounds = bounds
+                };
+                return new ShapeComponent { Kind = EditableObjectKind.Rectangle, Data = data, Module = s };
+            }
+            else
+            {
+                var ellipseThickness = EstimateEllipseThickness(comp);
+                var bounds = new WpfRect(comp.MinX, comp.MinY, bboxW, bboxH);
+                var data = new EditableObjectData
+                {
+                    Kind = EditableObjectKind.Ellipse,
+                    Color = color,
+                    Thickness = ellipseThickness,
+                    Bounds = bounds
+                };
+                return new ShapeComponent { Kind = EditableObjectKind.Ellipse, Data = data, Module = s };
+            }
+        }
+
+        // Линия или стрелка: вытянутый объект.
+        var geomComp = compLoose != null && compLoose.Pixels.Count > comp.Pixels.Count ? compLoose : comp;
+        if (!ReferenceEquals(geomComp, comp))
+            pca = Pca(geomComp);
+        var length = pca.MaxU - pca.MinU;
+        if (length < 4)
+            return null;
+
+        var vx = -pca.Uy;
+        var vy = pca.Ux;
+        var cx0 = pca.Cx;
+        var cy0 = pca.Cy;
+
+        var bins = Math.Max(4, (int)Math.Ceiling(length));
+        var minBin = new double[bins];
+        var maxBin = new double[bins];
+        for (var i = 0; i < bins; i++)
+        {
+            minBin[i] = double.MaxValue;
+            maxBin[i] = double.MinValue;
+        }
+
+        foreach (var p in geomComp.Pixels)
+        {
+            var dx = p.X + 0.5 - cx0;
+            var dy = p.Y + 0.5 - cy0;
+            var u = dx * pca.Ux + dy * pca.Uy;
+            var v = dx * vx + dy * vy;
+            var bin = Math.Clamp((int)Math.Floor((u - pca.MinU) / length * bins), 0, bins - 1);
+            if (v < minBin[bin]) minBin[bin] = v;
+            if (v > maxBin[bin]) maxBin[bin] = v;
+        }
+
+        var widths = new double[bins];
+        for (var i = 0; i < bins; i++)
+            widths[i] = maxBin[i] >= minBin[i] ? maxBin[i] - minBin[i] + 1 : 0;
+
+        var half = bins / 2;
+        double maxFirst = 0, maxSecond = 0;
+        var firstWidths = new List<double>();
+        var secondWidths = new List<double>();
+        for (var i = 0; i < bins; i++)
+        {
+            if (widths[i] <= 0)
+                continue;
+            if (i < half)
+            {
+                maxFirst = Math.Max(maxFirst, widths[i]);
+                firstWidths.Add(widths[i]);
+            }
+            else
+            {
+                maxSecond = Math.Max(maxSecond, widths[i]);
+                secondWidths.Add(widths[i]);
+            }
+        }
+
+        double Median(List<double> values)
+        {
+            if (values.Count == 0)
+                return 1;
+            values.Sort();
+            return values[values.Count / 2];
+        }
+
+        var isArrow = Math.Max(maxFirst, maxSecond) > Math.Max(Median(firstWidths), Median(secondWidths)) * 1.9 + 1.5;
+        var tailWidths = maxSecond > maxFirst ? firstWidths : secondWidths;
+        var thickness = Math.Max(1, Math.Round(Median(tailWidths)));
+        var headEndPositive = maxSecond > maxFirst;
+
+        if (!isArrow)
+        {
+            var cap = thickness / 2.0;
+            var start = new WpfPoint(
+                cx0 + pca.Ux * (pca.MinU + cap),
+                cy0 + pca.Uy * (pca.MinU + cap));
+            var end = new WpfPoint(
+                cx0 + pca.Ux * (pca.MaxU - cap),
+                cy0 + pca.Uy * (pca.MaxU - cap));
+            var bounds = new WpfRect(
+                Math.Min(start.X, end.X), Math.Min(start.Y, end.Y),
+                Math.Max(1, Math.Abs(end.X - start.X)), Math.Max(1, Math.Abs(end.Y - start.Y)));
+            var data = new EditableObjectData
+            {
+                Kind = EditableObjectKind.Line,
+                Color = color,
+                Thickness = thickness,
+                Start = start,
+                End = end,
+                Bounds = bounds
+            };
+            return new ShapeComponent { Kind = EditableObjectKind.Line, Data = data, Module = s };
+        }
+
+        // Стрелка: определяем, где наконечник.
+        var dirX = headEndPositive ? pca.Ux : -pca.Ux;
+        var dirY = headEndPositive ? pca.Uy : -pca.Uy;
+        var minProj = headEndPositive ? pca.MinU : -pca.MaxU;
+        var maxProj = headEndPositive ? pca.MaxU : -pca.MinU;
+
+        var startPoint = new WpfPoint(
+            cx0 + dirX * (minProj + thickness / 2.0),
+            cy0 + dirY * (minProj + thickness / 2.0));
+        var endPoint = new WpfPoint(
+            cx0 + dirX * maxProj,
+            cy0 + dirY * maxProj);
+
+        // Длина наконечника: по пикселям, выходящим за половину толщины.
+        var wideThreshold = Math.Max(thickness * 0.75, thickness / 2.0 + 1.0);
+        var absVs = new List<double>();
+        var wideProjs = new List<double>();
+        foreach (var p in geomComp.Pixels)
+        {
+            var dx = p.X + 0.5 - cx0;
+            var dy = p.Y + 0.5 - cy0;
+            var v = Math.Abs(dx * vx + dy * vy);
+            var proj = dx * dirX + dy * dirY;
+            absVs.Add(v);
+            if (v > wideThreshold)
+                wideProjs.Add(proj);
+        }
+
+        double Percentile(List<double> values, double fraction)
+        {
+            if (values.Count == 0)
+                return 0;
+            values.Sort();
+            var index = (int)Math.Round((values.Count - 1) * Math.Clamp(fraction, 0, 1));
+            return values[index];
+        }
+
+        var maxAbsV = Percentile(absVs, 0.995);
+        var headFromWidth = maxAbsV / 0.45;
+        var headFromProj = wideProjs.Count > 0
+            ? maxProj - Percentile(wideProjs, 0.08)
+            : headFromWidth;
+        var head = (headFromWidth + headFromProj) / 2.0 + 0.5;
+        var baseHead = Math.Max(11, thickness * 4.5);
+        var arrowSize = Math.Clamp(head / baseHead, 0.5, 2.5);
+        arrowSize = Math.Round(arrowSize * 10) / 10.0;
+
+        var arrowBounds = new WpfRect(
+            Math.Min(startPoint.X, endPoint.X), Math.Min(startPoint.Y, endPoint.Y),
+            Math.Max(1, Math.Abs(endPoint.X - startPoint.X)), Math.Max(1, Math.Abs(endPoint.Y - startPoint.Y)));
+        var arrowData = new EditableObjectData
+        {
+            Kind = EditableObjectKind.Arrow,
+            Color = color,
+            Thickness = thickness,
+            ArrowSize = arrowSize,
+            Start = startPoint,
+            End = endPoint,
+            Bounds = arrowBounds
+        };
+        return new ShapeComponent { Kind = EditableObjectKind.Arrow, Data = arrowData, Module = s };
+    }
+
+    private static double EstimateRectThickness(ComponentData comp)
+    {
+        var w = comp.MaxX - comp.MinX + 1;
+        var h = comp.MaxY - comp.MinY + 1;
+        var area = comp.Pixels.Count;
+        var sum = w + h;
+        var disc = sum * sum - 4.0 * area;
+        var t = disc > 0 ? (sum - Math.Sqrt(disc)) / 4.0 : 1;
+        t = Math.Clamp(t, 1, Math.Min(w, h) / 2.0);
+        return Math.Max(1, Math.Round(t));
+    }
+
+    private static double EstimateEllipseThickness(ComponentData comp)
+    {
+        var w = comp.MaxX - comp.MinX + 1;
+        var h = comp.MaxY - comp.MinY + 1;
+        var area = comp.Pixels.Count;
+        var bestT = 1.0;
+        var bestDiff = double.MaxValue;
+        var maxT = Math.Max(1, Math.Min(w, h) / 2.0);
+        for (var t = 0.5; t <= maxT; t += 0.05)
+        {
+            var a = Math.Max(0.5, (w - t) / 2.0);
+            var b = Math.Max(0.5, (h - t) / 2.0);
+            var perimeter = Math.PI * (3 * (a + b) - Math.Sqrt((3 * a + b) * (a + 3 * b)));
+            var expected = t * perimeter;
+            var diff = Math.Abs(expected - area);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                bestT = t;
+            }
+        }
+
+        return Math.Max(1, Math.Round(bestT));
+    }
+
+    private static int CountOccupiedCorners(ComponentData comp, int w, int h)
+    {
+        var size = Math.Max(3, Math.Min(10, (int)Math.Round(Math.Min(w, h) * 0.08)));
+        var corners = new (int X, int Y, int SignX, int SignY)[]
+        {
+            (comp.MinX, comp.MinY, 1, 1),
+            (comp.MaxX, comp.MinY, -1, 1),
+            (comp.MinX, comp.MaxY, 1, -1),
+            (comp.MaxX, comp.MaxY, -1, -1)
+        };
+        var occupied = 0;
+        foreach (var (x, y, sx, sy) in corners)
+        {
+            var found = false;
+            foreach (var p in comp.Pixels)
+            {
+                var dx = (p.X - x) * sx;
+                var dy = (p.Y - y) * sy;
+                if (dx >= 0 && dx < size && dy >= 0 && dy < size)
+                {
+                    found = true;
+                    break;
+                }
+            }
+
+            if (found)
+                occupied++;
+        }
+
+        return occupied;
+    }
+
+    private static EditableObjectData? DecodeNumber(ComponentData comp, WpfColor color, int bboxW, int bboxH,
+        double module, byte[] bgrBytes, byte[] grayBytes, int width, int height)
+    {
+        var coloredDiameter = (bboxW + bboxH) / 2.0;
+        var diameter = coloredDiameter;
+        for (var i = 0; i < 4; i++)
+        {
+            var border = Math.Max(1.5, diameter * 0.05);
+            diameter = coloredDiameter + 2 * border;
+        }
+
+        var centerX = (comp.MinX + comp.MaxX + 1) / 2.0;
+        var centerY = (comp.MinY + comp.MaxY + 1) / 2.0;
+        var bounds = new WpfRect(centerX - diameter / 2.0, centerY - diameter / 2.0, diameter, diameter);
+
+        var baseCell = PixelFont.NumberCellSize(diameter);
+        var candidateCells = new List<double>();
+        void AddNumberCell(double c)
+        {
+            c = Math.Round(c * 2) / 2.0;
+            if (c >= 1 && c <= 12 && !candidateCells.Contains(c))
+                candidateCells.Add(c);
+        }
+
+        AddNumberCell(baseCell);
+        AddNumberCell(diameter / 16.0);
+        AddNumberCell(baseCell - 0.5);
+        AddNumberCell(baseCell + 0.5);
+        AddNumberCell(diameter / 16.0 - 0.5);
+        AddNumberCell(diameter / 16.0 + 0.5);
+
+        var bestDigits = string.Empty;
+        var bestScore = 0.0;
+        var bestCell = (double)baseCell;
+        foreach (var cell in candidateCells)
+        {
+            var maxLen = Math.Max(1, (int)Math.Floor((diameter * 0.86) / (PixelFont.AdvanceCols * cell)));
+            for (var len = 1; len <= Math.Max(1, maxLen); len++)
+            {
+                var inkWidth = ((len * PixelFont.AdvanceCols) - 1) * cell;
+                var inkHeight = PixelFont.GlyphRows * cell;
+                var left = bounds.X + (bounds.Width - inkWidth) / 2.0;
+                var top = bounds.Y + (bounds.Height - inkHeight) / 2.0;
+                var digits = new char[len];
+                var ok = true;
+                double scoreSum = 0;
+                for (var i = 0; i < len && ok; i++)
+                {
+                    var gx = left + i * PixelFont.AdvanceCols * cell;
+                    var bestDigit = '?';
+                    var bestLocal = -1.0;
+                    for (var d = 0; d <= 9; d++)
+                    {
+                        var pattern = PixelFont.TryGetPattern((char)('0' + d), out var bits) ? bits : 0UL;
+                        var local = ScoreBrightGlyph(bgrBytes, width, height, gx, top, cell, pattern);
+                        if (local > bestLocal)
+                        {
+                            bestLocal = local;
+                            bestDigit = (char)('0' + d);
+                        }
+                    }
+
+                    if (bestLocal < 0.52)
+                    {
+                        ok = false;
+                        break;
+                    }
+
+                    digits[i] = bestDigit;
+                    scoreSum += bestLocal;
+                }
+
+                if (!ok)
+                    continue;
+                var average = scoreSum / len;
+                if (average > bestScore)
+                {
+                    bestScore = average;
+                    bestDigits = new string(digits);
+                    bestCell = cell;
+                }
+            }
+        }
+
+        if (string.IsNullOrEmpty(bestDigits) || bestScore < 0.55)
+            return null;
+
+        return new EditableObjectData
+        {
+            Kind = EditableObjectKind.Number,
+            Color = color,
+            Thickness = 2,
+            FontSize = Math.Round(diameter * 0.46),
+            Text = bestDigits,
+            Bounds = bounds
+        };
+    }
+
+    private static double ScoreBrightGlyph(byte[] bgr, int cols, int rows, double left, double top, double cell,
+        ulong pattern)
+    {
+        double scoreSum = 0;
+        var samples = 3;
+        for (var r = 0; r < PixelFont.GlyphRows; r++)
+        for (var c = 0; c < PixelFont.GlyphCols; c++)
+        {
+            var bright = 0;
+            var total = 0;
+            for (var sy = 0; sy < samples; sy++)
+            for (var sx = 0; sx < samples; sx++)
+            {
+                var px = (int)Math.Floor(left + (c + 0.2 + 0.6 * sx / (samples - 1)) * cell);
+                var py = (int)Math.Floor(top + (r + 0.2 + 0.6 * sy / (samples - 1)) * cell);
+                total++;
+                if (px < 0 || py < 0 || px >= cols || py >= rows)
+                    continue;
+                var idx = (py * cols + px) * 3;
+                var b = bgr[idx];
+                var g = bgr[idx + 1];
+                var rr = bgr[idx + 2];
+                if (b > 175 && g > 175 && rr > 175)
+                    bright++;
+            }
+
+            var bit = ((pattern >> (r * PixelFont.GlyphCols + c)) & 1UL) != 0;
+            var observed = bright >= total / 2.0 + 0.5;
+            if (observed == bit)
+                scoreSum += 1;
+        }
+
+        return scoreSum / (PixelFont.GlyphRows * PixelFont.GlyphCols);
+    }
+
+    // ---------------------------------------------------------------- pixel font decoding
+
+    private sealed class GlyphMatch
+    {
+        public char Char { get; init; }
+        public double Purity { get; init; }
+        public bool IsBlank { get; init; }
+    }
+
+    private static GlyphMatch? SampleGlyph(byte[] mask, int cols, int rows, double left, double top, double cell,
+        bool allowFuzzy = false)
+    {
+        if (cell < 1.2)
+            return null;
+        ulong pattern = 0;
+        double puritySum = 0;
+        var samples = 3;
+        for (var r = 0; r < PixelFont.GlyphRows; r++)
+        for (var c = 0; c < PixelFont.GlyphCols; c++)
+        {
+            var on = 0;
+            for (var sy = 0; sy < samples; sy++)
+            for (var sx = 0; sx < samples; sx++)
+            {
+                var fx = left + (c + 0.30 + 0.40 * sx / (samples - 1)) * cell;
+                var fy = top + (r + 0.30 + 0.40 * sy / (samples - 1)) * cell;
+                var px = (int)Math.Floor(fx);
+                var py = (int)Math.Floor(fy);
+                if (px < 0 || py < 0 || px >= cols || py >= rows)
+                    continue;
+                // Билинейная выборка маски для масштабированных изображений.
+                if (mask[py * cols + px] > 0)
+                    on++;
+            }
+
+            var bit = on >= (samples * samples) / 2.0 + 0.5;
+            var consistency = bit ? on / (double)(samples * samples) : 1.0 - on / (double)(samples * samples);
+            puritySum += consistency;
+            if (bit)
+                pattern |= 1UL << (r * PixelFont.GlyphCols + c);
+        }
+
+        var purity = puritySum / (PixelFont.GlyphRows * PixelFont.GlyphCols);
+        if (pattern == 0)
+            return new GlyphMatch { Char = ' ', Purity = purity, IsBlank = true };
+        if (PixelFont.TryGetChar(pattern, out var ch))
+            return new GlyphMatch { Char = ch, Purity = purity, IsBlank = false };
+        if (allowFuzzy && cell < 3.1 && purity >= 0.65 &&
+            PixelFont.TryFindNearest(pattern, 5, out var fuzzy))
+            return new GlyphMatch { Char = fuzzy, Purity = purity, IsBlank = false };
+        return null;
+    }
+
+    private static EditableObjectData? TryDecodeText(byte[] mask, byte[] bgrBytes, int width, int height,
+        int anchorX, int anchorY, int anchorW, int anchorH, int colorIndex, double? scaleHint)
+    {
+        var candidateCells = new List<double>();
+        void AddExact(double c)
+        {
+            if (c < 1.3 || c > 12.5)
+                return;
+            var v = Math.Round(c * 100) / 100.0;
+            if (!candidateCells.Contains(v))
+                candidateCells.Add(v);
+        }
+
+        void AddCell(double c)
+        {
+            if (c < 1.3 || c > 12.5)
+                return;
+            for (var k = 0; k <= 4; k++)
+            {
+                foreach (var sign in k == 0 ? new[] { 0 } : new[] { 1, -1 })
+                {
+                    var v = Math.Round((c + sign * k * 0.15) * 20) / 20.0;
+                    if (v >= 1.3 && v <= 12.5 && !candidateCells.Contains(v))
+                        candidateCells.Add(v);
+                }
+            }
+        }
+
+        if (scaleHint is > 0.1)
+        {
+            foreach (var baseCell in new double[] { 2, 3, 4, 6, 8 })
+            {
+                var c = baseCell * scaleHint.Value;
+                AddExact(c);
+                AddExact(c - 0.03);
+                AddExact(c + 0.03);
+            }
+        }
+
+        for (var k = 1; k <= PixelFont.GlyphCols; k++)
+            AddCell(anchorW / (double)k);
+        for (var k = 1; k <= PixelFont.GlyphRows; k++)
+            AddCell(anchorH / (double)k);
+
+        foreach (var cell in candidateCells)
+        {
+            for (var kx = 0; kx < PixelFont.GlyphCols; kx++)
+            for (var ky = 0; ky < PixelFont.GlyphRows; ky++)
+            {
+                var gx = anchorX - kx * cell;
+                var gy = anchorY - ky * cell;
+                if (gx < -cell || gy < -cell)
+                    continue;
+                var match = SampleGlyph(mask, width, height, gx, gy, cell);
+                if (match == null || match.IsBlank || match.Purity < 0.78)
+                    continue;
+
+                var text = DecodeTextLineBlock(mask, bgrBytes, width, height, gx, gy, cell);
+                if (text == null)
+                    continue;
+                if (!VerifyTextRing(bgrBytes, width, height, text.Bounds, cell))
+                    continue;
+                text.Kind = EditableObjectKind.Text;
+                text.Color = Palette[colorIndex];
+                return text;
+            }
+        }
+
+        return null;
+    }
+
+    private static EditableObjectData? DecodeTextLineBlock(byte[] mask, byte[] bgrBytes, int width, int height,
+        double anchorGx, double anchorGy, double cell)
+    {
+        var step = PixelFont.AdvanceCols * cell;
+
+        // Идём влево до начала строки.
+        var leftX = anchorGx;
+        var probeX = anchorGx;
+        var blanks = 0;
+        for (var i = 0; i < 200; i++)
+        {
+            probeX -= step;
+            if (probeX < -cell)
+                break;
+            var m = SampleGlyph(mask, width, height, probeX, anchorGy, cell, allowFuzzy: true);
+            if (m == null || m.Purity < 0.74)
+                break;
+            if (!m.IsBlank)
+            {
+                leftX = probeX;
+                blanks = 0;
+            }
+            else
+            {
+                blanks++;
+                if (blanks > 4)
+                    break;
+            }
+        }
+
+        string? DecodeLineAt(double lineTop)
+        {
+            var chars = new List<char>();
+            var pendingSpaces = 0;
+            var started = false;
+            for (var i = 0; i < 200; i++)
+            {
+                var x = leftX + i * step;
+                if (x >= width + cell)
+                    break;
+                var m = SampleGlyph(mask, width, height, x, lineTop, cell, allowFuzzy: true);
+                if (m == null || m.Purity < 0.74)
+                    break;
+                if (m.IsBlank)
+                {
+                    if (!started)
+                        continue;
+                    pendingSpaces++;
+                    if (pendingSpaces > 6)
+                        break;
+                    continue;
+                }
+
+                if (pendingSpaces > 0)
+                {
+                    for (var s = 0; s < pendingSpaces; s++)
+                        chars.Add(' ');
+                    pendingSpaces = 0;
+                }
+
+                started = true;
+                chars.Add(m.Char);
+            }
+
+            if (chars.Count == 0)
+                return null;
+            return new string(chars.ToArray()).TrimEnd();
+        }
+
+        var anchorLine = DecodeLineAt(anchorGy);
+        if (string.IsNullOrEmpty(anchorLine))
+            return null;
+
+        var lineStep = PixelFont.LineRows * cell;
+        var lines = new List<(int Index, double Top, string Text)> { (0, anchorGy, anchorLine) };
+
+        var topLineIndex = 0;
+        for (var k = 1; k <= 8; k++)
+        {
+            var top = anchorGy - k * lineStep;
+            if (top < -cell)
+                break;
+            var line = DecodeLineAt(top);
+            if (string.IsNullOrEmpty(line))
+                break;
+            lines.Add((-k, top, line));
+            topLineIndex = -k;
+        }
+
+        for (var k = 1; k <= 8; k++)
+        {
+            var top = anchorGy + k * lineStep;
+            if (top >= height)
+                break;
+            var line = DecodeLineAt(top);
+            if (string.IsNullOrEmpty(line))
+                break;
+            lines.Add((k, top, line));
+        }
+
+        lines.Sort((a, b) => a.Index.CompareTo(b.Index));
+        var allText = string.Join("\n", lines.Select(l => l.Text));
+        if (allText.Length == 0)
+            return null;
+
+        var topY = anchorGy + topLineIndex * lineStep;
+        var maxCols = lines.Max(l => l.Text.Length);
+        var blockWidth = Math.Max(step, maxCols * step);
+        var blockHeight = Math.Max(lineStep, lines.Count * lineStep);
+        var bounds = new WpfRect(leftX, topY, blockWidth, blockHeight);
+        if (bounds.Right <= 0 || bounds.Bottom <= 0 || bounds.X >= width || bounds.Y >= height)
+            return null;
+
+        var cellInt = Math.Max(1, (int)Math.Round(cell));
+        return new EditableObjectData
+        {
+            Kind = EditableObjectKind.Text,
+            Thickness = 2,
+            FontSize = PixelFont.FontSizeForCell(cellInt),
+            Text = allText,
+            Bounds = bounds
+        };
+    }
+
+    private static bool VerifyTextRing(byte[] bgr, int cols, int rows, WpfRect bounds, double cell)
+    {
+        var offsets = new (double X, double Y)[]
+        {
+            (0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)
+        };
+        var baseCells = new double[] { 2, 3, 4, 6, 8 };
+
+        foreach (var baseCell in baseCells)
+        {
+            var s = 3.0 * cell / baseCell;
+            if (s < 1.4 || s > 5.8)
+                continue;
+            foreach (var offset in offsets)
+            {
+                var rect = bounds;
+                rect.Offset(offset.X, offset.Y);
+                var limit = 1.12 * s + 0.25;
+                var pad = (int)Math.Ceiling(limit) + 2;
+                var x0 = Math.Max(0, (int)Math.Floor(rect.X) - pad);
+                var y0 = Math.Max(0, (int)Math.Floor(rect.Y) - pad);
+                var x1 = Math.Min(cols, (int)Math.Ceiling(rect.Right) + pad);
+                var y1 = Math.Min(rows, (int)Math.Ceiling(rect.Bottom) + pad);
+                var samples = new List<(double X, double Y, double Dist, sbyte Sign)>();
+                var sides = new List<int>();
+                for (var y = y0; y < y1; y++)
+                for (var x = x0; x < x1; x++)
+                {
+                    var cx = x + 0.5;
+                    var cy = y + 0.5;
+                    var dx = cx < rect.Left ? rect.Left - cx : cx > rect.Right ? cx - rect.Right : 0;
+                    var dy = cy < rect.Top ? rect.Top - cy : cy > rect.Bottom ? cy - rect.Bottom : 0;
+                    var dist = Math.Sqrt(dx * dx + dy * dy);
+                    if (dist <= 0.2 || dist > limit)
+                        continue;
+                    var sign = FrameSign(bgr, y * cols + x);
+                    samples.Add((cx, cy, dist, sign));
+                    sides.Add(dx > dy ? (cx < rect.Left ? 2 : 3) : (cy < rect.Top ? 0 : 1));
+                }
+
+                if (samples.Count < 30)
+                    continue;
+                var info = EvaluateScales(samples, new List<double> { s }, 12, null, 0);
+                if (info == null)
+                    continue;
+
+                var sums = new double[4];
+                var counts = new int[4];
+                for (var i = 0; i < samples.Count; i++)
+                {
+                    var sample = samples[i];
+                    if (sample.Dist <= 0.2 || sample.Dist > limit || sample.Sign == 0)
+                        continue;
+                    var px = (int)Math.Floor((sample.X + info.PhaseX) / s);
+                    var py = (int)Math.Floor((sample.Y + info.PhaseY) / s);
+                    var pattern = ((px + py) & 1) == 0 ? -1 : 1;
+                    sums[sides[i]] += sample.Sign * pattern;
+                    counts[sides[i]]++;
+                }
+
+                var sideOk = true;
+                for (var side = 0; side < 4; side++)
+                {
+                    var ss = counts[side] > 0 ? sums[side] / counts[side] : 0;
+                    if (counts[side] < 3 || ss < 0.30)
+                        sideOk = false;
+                }
+
+                if (info.Score >= 0.68 && info.Purity >= 0.30 && sideOk)
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     // ---------------------------------------------------------------- OpenCV <-> WPF
@@ -1008,14 +2188,6 @@ public static class EditableFrameCodec
         return bgr;
     }
 
-    private static Mat ToGrayMat(BitmapSource source)
-    {
-        using var bgr = ToBgrMat(source);
-        var gray = new Mat();
-        Cv2.CvtColor(bgr, gray, ColorConversionCodes.BGR2GRAY);
-        return gray;
-    }
-
     private static BitmapSource MatToBitmapSource(Mat bgr)
     {
         using var bgra = new Mat();
@@ -1024,7 +2196,7 @@ public static class EditableFrameCodec
         var height = bgra.Rows;
         var stride = width * 4;
         var pixels = new byte[stride * height];
-        System.Runtime.InteropServices.Marshal.Copy(bgra.Data, pixels, 0, pixels.Length);
+        Marshal.Copy(bgra.Data, pixels, 0, pixels.Length);
         var bitmap = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, stride);
         bitmap.Freeze();
         return bitmap;

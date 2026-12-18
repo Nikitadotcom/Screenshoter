@@ -494,8 +494,19 @@ public partial class EditorWindow : Window
         }
     }
 
+    private static bool UsesLayoutBounds(UIElement element) =>
+        element is PixelTextElement or PixelNumberElement;
+
     private static Rect GetLocalContentBounds(UIElement element)
     {
+        if (UsesLayoutBounds(element))
+        {
+            var fe = (FrameworkElement)element;
+            return new Rect(0, 0,
+                Math.Max(1, double.IsNaN(fe.Width) || fe.Width <= 0 ? fe.RenderSize.Width : fe.Width),
+                Math.Max(1, double.IsNaN(fe.Height) || fe.Height <= 0 ? fe.RenderSize.Height : fe.Height));
+        }
+
         var bounds = VisualTreeHelper.GetDescendantBounds(element);
         if (bounds.IsEmpty)
             bounds = new Rect(0, 0, Math.Max(1, element.RenderSize.Width),
@@ -537,9 +548,7 @@ public partial class EditorWindow : Window
 
     private Rect GetElementBounds(UIElement element)
     {
-        var bounds = VisualTreeHelper.GetDescendantBounds(element);
-        if (bounds.IsEmpty)
-            bounds = new Rect(0, 0, element.RenderSize.Width, element.RenderSize.Height);
+        var bounds = GetLocalContentBounds(element);
         return element.TransformToAncestor(DrawCanvas).TransformBounds(bounds);
     }
 
@@ -1096,13 +1105,13 @@ public partial class EditorWindow : Window
                 shape.Stroke = brush;
                 shape.StrokeThickness = info.Thickness;
                 break;
-            case ElementKind.Text when element is TextBlock text:
-                text.Foreground = brush;
+            case ElementKind.Text when element is PixelTextElement text:
+                text.Color = info.Color;
                 text.FontSize = info.FontSize;
+                text.UpdateSize();
                 break;
-            case ElementKind.Number when element is Grid number && number.Children.Count > 0 &&
-                                          number.Children[0] is Ellipse circle:
-                circle.Fill = brush;
+            case ElementKind.Number when element is PixelNumberElement number:
+                number.Color = info.Color;
                 break;
         }
     }
@@ -1275,17 +1284,16 @@ public partial class EditorWindow : Window
                 case EditableObjectKind.Rectangle:
                 case EditableObjectKind.Ellipse:
                 {
-                    var inset = Math.Max(0, data.Thickness / 2.0);
                     Shape shape = data.Kind == EditableObjectKind.Rectangle
                         ? new Rectangle()
                         : new Ellipse();
                     shape.Stroke = brush;
                     shape.StrokeThickness = data.Thickness;
                     shape.Fill = Brushes.Transparent;
-                    shape.Width = Math.Max(1, data.Bounds.Width - inset * 2);
-                    shape.Height = Math.Max(1, data.Bounds.Height - inset * 2);
-                    Canvas.SetLeft(shape, data.Bounds.X + inset);
-                    Canvas.SetTop(shape, data.Bounds.Y + inset);
+                    shape.Width = Math.Max(1, data.Bounds.Width);
+                    shape.Height = Math.Max(1, data.Bounds.Height);
+                    Canvas.SetLeft(shape, data.Bounds.X);
+                    Canvas.SetTop(shape, data.Bounds.Y);
                     info = new ElementInfo
                     {
                         Kind = data.Kind == EditableObjectKind.Rectangle
@@ -1302,15 +1310,13 @@ public partial class EditorWindow : Window
 
                 case EditableObjectKind.Text:
                 {
-                    var text = new TextBlock
+                    var text = new PixelTextElement
                     {
                         Text = data.Text,
-                        FontFamily = new FontFamily("Segoe UI"),
-                        FontSize = data.FontSize,
-                        Foreground = brush,
-                        TextWrapping = TextWrapping.Wrap,
-                        Width = Math.Max(1, data.Bounds.Width)
+                        Color = data.Color,
+                        FontSize = data.FontSize
                     };
+                    text.UpdateSize();
                     Canvas.SetLeft(text, data.Bounds.X);
                     Canvas.SetTop(text, data.Bounds.Y);
                     info = new ElementInfo
@@ -1330,24 +1336,14 @@ public partial class EditorWindow : Window
                     var width = Math.Max(1, data.Bounds.Width);
                     var height = Math.Max(1, data.Bounds.Height);
                     var diameter = Math.Min(width, height);
-                    var grid = new Grid { Width = width, Height = height };
-                    grid.Children.Add(new Ellipse
-                    {
-                        Fill = brush,
-                        Stroke = Brushes.White,
-                        StrokeThickness = Math.Max(1.5, diameter * 0.05)
-                    });
-                    grid.Children.Add(new TextBlock
+                    var number = new PixelNumberElement
                     {
                         Text = data.Text,
-                        Foreground = Brushes.White,
-                        FontSize = Math.Max(8, diameter * 0.46),
-                        FontWeight = FontWeights.Bold,
-                        HorizontalAlignment = HorizontalAlignment.Center,
-                        VerticalAlignment = VerticalAlignment.Center
-                    });
-                    Canvas.SetLeft(grid, data.Bounds.X);
-                    Canvas.SetTop(grid, data.Bounds.Y);
+                        Color = data.Color,
+                        Diameter = diameter
+                    };
+                    Canvas.SetLeft(number, data.Bounds.X + (width - diameter) / 2.0);
+                    Canvas.SetTop(number, data.Bounds.Y + (height - diameter) / 2.0);
                     info = new ElementInfo
                     {
                         Kind = ElementKind.Number,
@@ -1356,7 +1352,7 @@ public partial class EditorWindow : Window
                         FontSize = data.FontSize,
                         ArrowSize = data.ArrowSize
                     };
-                    element = grid;
+                    element = number;
                     break;
                 }
             }
@@ -1421,13 +1417,13 @@ public partial class EditorWindow : Window
             data.Start = transform.Transform(info.Start);
             data.End = transform.Transform(info.End);
         }
-        else if (info.Kind == ElementKind.Text && element is TextBlock textBlock)
+        else if (info.Kind == ElementKind.Text && element is PixelTextElement pixelText)
         {
-            data.Text = textBlock.Text;
+            data.Text = pixelText.Text;
         }
-        else if (info.Kind == ElementKind.Number && element is Grid grid)
+        else if (info.Kind == ElementKind.Number && element is PixelNumberElement pixelNumber)
         {
-            data.Text = grid.Children.OfType<TextBlock>().FirstOrDefault()?.Text ?? string.Empty;
+            data.Text = pixelNumber.Text;
         }
 
         return data;
@@ -2091,31 +2087,17 @@ public partial class EditorWindow : Window
     private void AddNumber(Point point)
     {
         var size = Math.Clamp(_image.PixelHeight * 0.035, 26, 72);
-        var brush = new SolidColorBrush(_color);
-        brush.Freeze();
 
-        var grid = new Grid { Width = size, Height = size };
-        var ellipse = new Ellipse
-        {
-            Fill = brush,
-            Stroke = Brushes.White,
-            StrokeThickness = Math.Max(1.5, size * 0.05)
-        };
-        var text = new TextBlock
+        var number = new PixelNumberElement
         {
             Text = (_numberCounter++).ToString(),
-            Foreground = Brushes.White,
-            FontSize = size * 0.46,
-            FontWeight = FontWeights.Bold,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
+            Color = _color,
+            Diameter = size
         };
-        grid.Children.Add(ellipse);
-        grid.Children.Add(text);
-        Canvas.SetLeft(grid, point.X - size / 2);
-        Canvas.SetTop(grid, point.Y - size / 2);
-        DrawCanvas.Children.Add(grid);
-        Commit(grid, NewElementInfo(ElementKind.Number));
+        Canvas.SetLeft(number, point.X - size / 2);
+        Canvas.SetTop(number, point.Y - size / 2);
+        DrawCanvas.Children.Add(number);
+        Commit(number, NewElementInfo(ElementKind.Number));
     }
 
     private void Commit(UIElement element, ElementInfo info)
@@ -2241,22 +2223,20 @@ public partial class EditorWindow : Window
         if (string.IsNullOrWhiteSpace(text))
             return;
 
-        var block = new TextBlock
+        var color = foreground is SolidColorBrush foregroundBrush ? foregroundBrush.Color : _color;
+        var block = new PixelTextElement
         {
             Text = text,
-            FontFamily = box.FontFamily,
-            FontSize = fontSize,
-            Foreground = foreground,
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = Math.Max(140, _image.PixelWidth - left - 8)
+            Color = color,
+            FontSize = fontSize
         };
+        block.UpdateSize();
         Canvas.SetLeft(block, left);
         Canvas.SetTop(block, top);
         DrawCanvas.Children.Add(block);
         var info = NewElementInfo(ElementKind.Text);
         info.FontSize = fontSize;
-        if (foreground is SolidColorBrush foregroundBrush)
-            info.Color = foregroundBrush.Color;
+        info.Color = color;
         Commit(block, info);
     }
 
@@ -2296,6 +2276,8 @@ public partial class EditorWindow : Window
     private Point ClampPoint(Point point) => new(
         Math.Clamp(point.X, 0, DrawCanvas.Width),
         Math.Clamp(point.Y, 0, DrawCanvas.Height));
+
+    internal BitmapSource RenderForSelfTest() => RenderFlattened();
 
     private BitmapSource RenderFlattened()
     {

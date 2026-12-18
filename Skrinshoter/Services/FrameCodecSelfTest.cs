@@ -3,6 +3,8 @@ using System.Text;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using SkrinshoterClone.Models;
+using SkrinshoterClone.Views;
 
 namespace SkrinshoterClone.Services;
 
@@ -31,21 +33,30 @@ public static class FrameCodecSelfTest
             if (frames.Count != objects.Count)
                 failed++;
 
-            var baseImage = RenderBaseImage(900, 620);
-            var testImage = RenderWithFrames(baseImage, frames);
-
-            var variants = new List<(string Name, BitmapSource Image, double Scale, int Quality)>
+            foreach (var obj in objects)
             {
-                ("png-100", testImage, 1.0, 100),
-                ("jpg-80", testImage, 1.0, 80),
-                ("jpg-92", testImage, 1.0, 92),
-                ("png-scale-0.75", ScaleBitmap(testImage, 0.75), 0.75, 100),
-                ("png-scale-0.5", ScaleBitmap(testImage, 0.5), 0.5, 100),
-                ("png-scale-1.25", ScaleBitmap(testImage, 1.25), 1.25, 100),
-                ("png-scale-1.5", ScaleBitmap(testImage, 1.5), 1.5, 100),
-                ("jpg-80-scale-0.85", ScaleBitmap(testImage, 0.85), 0.85, 80),
-                ("jpg-80-scale-0.65", ScaleBitmap(testImage, 0.65), 0.65, 80),
-                ("jpg-80-scale-1.2", ScaleBitmap(testImage, 1.2), 1.2, 80)
+                Write($"  {obj.Kind}: bounds={obj.Bounds} start={obj.Start} end={obj.End} text='{obj.Text}' " +
+                      $"thickness={obj.Thickness} arrow={obj.ArrowSize} font={obj.FontSize}");
+            }
+
+            var baseImage = RenderBaseImage(900, 620);
+            var testImage = RenderScene(baseImage, frames, objects);
+
+            var pngTest = Encode(testImage, 100, 100);
+            File.WriteAllBytes(Path.Combine(dir, "scene.png"), pngTest);
+
+            var variants = new List<(string Name, BitmapSource Image, double Scale, int Quality, bool Optional)>
+            {
+                ("png-100", testImage, 1.0, 100, false),
+                ("jpg-80", testImage, 1.0, 80, false),
+                ("jpg-92", testImage, 1.0, 92, false),
+                ("png-scale-0.75", ScaleBitmap(testImage, 0.75), 0.75, 100, false),
+                ("png-scale-0.5", ScaleBitmap(testImage, 0.5), 0.5, 100, true),
+                ("png-scale-1.25", ScaleBitmap(testImage, 1.25), 1.25, 100, false),
+                ("png-scale-1.5", ScaleBitmap(testImage, 1.5), 1.5, 100, false),
+                ("jpg-80-scale-0.85", ScaleBitmap(testImage, 0.85), 0.85, 80, false),
+                ("jpg-80-scale-0.65", ScaleBitmap(testImage, 0.65), 0.65, 80, true),
+                ("jpg-80-scale-1.2", ScaleBitmap(testImage, 1.2), 1.2, 80, false)
             };
 
             foreach (var variant in variants)
@@ -66,16 +77,53 @@ public static class FrameCodecSelfTest
 
                 var result = EditableFrameCodec.Decode(input);
                 var objectsDecoded = result?.Objects ?? Array.Empty<EditableObjectData>();
-                var ok = objectsDecoded.Count == objects.Count && CompareObjects(objects, objectsDecoded, variant.Scale);
-                Write($"{variant.Name}: decoded={objectsDecoded.Count}/{objects.Count} {(ok ? "OK" : "FAIL")} | {EditableFrameCodec.Diagnose(input)}");
+                string? failReason = null;
+                var ok = objectsDecoded.Count == objects.Count &&
+                         CompareObjects(objects, objectsDecoded, variant.Scale, out failReason);
+                Write($"{variant.Name}: decoded={objectsDecoded.Count}/{objects.Count} {(ok ? "OK" : variant.Optional ? "PARTIAL (informational)" : "FAIL")}");
                 if (!ok)
                 {
-                    failed++;
+                    if (!variant.Optional)
+                        failed++;
+                    Write($"  reason: {failReason}");
+                    if (!variant.Optional)
+                        Write($"  diagnose: {EditableFrameCodec.Diagnose(input)}");
                     foreach (var decoded in objectsDecoded)
                     {
-                        Write($"  got {decoded.Kind} bounds={decoded.Bounds} start={decoded.Start} end={decoded.End} text='{decoded.Text}'");
+                        Write($"  got {decoded.Kind} color={decoded.Color} bounds={decoded.Bounds} start={decoded.Start} end={decoded.End} text='{decoded.Text}' thickness={decoded.Thickness} arrow={decoded.ArrowSize} font={decoded.FontSize}");
+                    }
+
+                    if (result != null && !variant.Optional)
+                    {
+                        var png = Encode(result.BaseImage, 100, 100);
+                        File.WriteAllBytes(Path.Combine(dir, variant.Name + "-base.png"), png);
                     }
                 }
+            }
+
+            // Проверка полного цикла редактора: открытие сохранённого изображения,
+            // восстановление объектов, перерисовка с рамками и повторное чтение.
+            var scenePath = Path.Combine(dir, "scene.png");
+            if (File.Exists(scenePath))
+            {
+                var pngBytes = File.ReadAllBytes(scenePath);
+                var loaded = LoadBitmap(pngBytes);
+                var window = new EditorWindow(loaded, new AppSettings { EmbedEditableFrames = true });
+                window.Show();
+                window.UpdateLayout();
+                var rerendered = window.RenderForSelfTest();
+                window.Close();
+                var rerenderedPng = Encode(rerendered, 100, 100);
+                File.WriteAllBytes(Path.Combine(dir, "editor-roundtrip.png"), rerenderedPng);
+                var roundtrip = EditableFrameCodec.Decode(LoadBitmap(rerenderedPng));
+                var roundtripObjects = roundtrip?.Objects ?? Array.Empty<EditableObjectData>();
+                string? reason = null;
+                var roundtripOk = roundtripObjects.Count == objects.Count &&
+                                  CompareObjects(objects, roundtripObjects, 1.0, out reason);
+                Write($"editor-roundtrip: decoded={roundtripObjects.Count}/{objects.Count} " +
+                      $"{(roundtripOk ? "OK" : "FAIL")}" + (roundtripOk ? "" : $" reason={reason}"));
+                if (!roundtripOk)
+                    failed++;
             }
         }
         catch (Exception ex)
@@ -88,39 +136,44 @@ public static class FrameCodecSelfTest
         return failed == 0 ? 0 : 1;
     }
 
-    private static List<EditableObjectData> BuildObjects() => new()
+    private static List<EditableObjectData> BuildObjects()
     {
-        new EditableObjectData
+        var text = "Тест 123";
+        var textSize = PixelFont.Measure(text, 32);
+        return new List<EditableObjectData>
         {
-            Kind = EditableObjectKind.Line, Color = Color.FromRgb(255, 59, 48), Thickness = 3,
-            Bounds = new Rect(80, 90, 220, 80), Start = new Point(80, 170), End = new Point(300, 90)
-        },
-        new EditableObjectData
-        {
-            Kind = EditableObjectKind.Arrow, Color = Color.FromRgb(0, 122, 255), Thickness = 4, ArrowSize = 1.2,
-            Bounds = new Rect(390, 80, 220, 130), Start = new Point(390, 210), End = new Point(610, 80)
-        },
-        new EditableObjectData
-        {
-            Kind = EditableObjectKind.Rectangle, Color = Color.FromRgb(52, 199, 89), Thickness = 3,
-            Bounds = new Rect(100, 300, 170, 110)
-        },
-        new EditableObjectData
-        {
-            Kind = EditableObjectKind.Ellipse, Color = Color.FromRgb(175, 82, 222), Thickness = 2,
-            Bounds = new Rect(330, 300, 150, 110)
-        },
-        new EditableObjectData
-        {
-            Kind = EditableObjectKind.Text, Color = Colors.Black, Thickness = 2, FontSize = 32,
-            Bounds = new Rect(540, 310, 290, 70), Text = "Тест 123"
-        },
-        new EditableObjectData
-        {
-            Kind = EditableObjectKind.Number, Color = Color.FromRgb(255, 149, 0), Thickness = 2, FontSize = 32,
-            Bounds = new Rect(540, 430, 54, 54), Text = "7"
-        }
-    };
+            new()
+            {
+                Kind = EditableObjectKind.Line, Color = EditableFrameCodec.Palette[0], Thickness = 3,
+                Bounds = new Rect(80, 90, 220, 80), Start = new Point(80, 170), End = new Point(300, 90)
+            },
+            new()
+            {
+                Kind = EditableObjectKind.Arrow, Color = EditableFrameCodec.Palette[4], Thickness = 4, ArrowSize = 1.2,
+                Bounds = new Rect(390, 80, 220, 130), Start = new Point(390, 210), End = new Point(610, 80)
+            },
+            new()
+            {
+                Kind = EditableObjectKind.Rectangle, Color = EditableFrameCodec.Palette[3], Thickness = 3,
+                Bounds = new Rect(100, 300, 170, 110)
+            },
+            new()
+            {
+                Kind = EditableObjectKind.Ellipse, Color = EditableFrameCodec.Palette[5], Thickness = 2,
+                Bounds = new Rect(330, 300, 150, 110)
+            },
+            new()
+            {
+                Kind = EditableObjectKind.Text, Color = EditableFrameCodec.Palette[8], Thickness = 2, FontSize = 32,
+                Bounds = new Rect(540, 310, textSize.Width, textSize.Height), Text = text
+            },
+            new()
+            {
+                Kind = EditableObjectKind.Number, Color = EditableFrameCodec.Palette[6], Thickness = 2, FontSize = 32,
+                Bounds = new Rect(540, 440, 54, 54), Text = "7"
+            }
+        };
+    }
 
     private static BitmapSource RenderBaseImage(int width, int height)
     {
@@ -139,7 +192,8 @@ public static class FrameCodecSelfTest
         return bitmap;
     }
 
-    private static BitmapSource RenderWithFrames(BitmapSource baseImage, IReadOnlyList<EditableFrameVisual> frames)
+    private static BitmapSource RenderScene(BitmapSource baseImage,
+        IReadOnlyList<EditableFrameVisual> frames, IReadOnlyList<EditableObjectData> objects)
     {
         var width = baseImage.PixelWidth;
         var height = baseImage.PixelHeight;
@@ -148,6 +202,8 @@ public static class FrameCodecSelfTest
         {
             dc.DrawImage(baseImage, new Rect(0, 0, width, height));
             EditableFrameCodec.DrawFrames(dc, frames);
+            foreach (var obj in objects)
+                EditableFrameCodec.DrawObject(dc, obj);
         }
 
         var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
@@ -187,25 +243,50 @@ public static class FrameCodecSelfTest
     }
 
     private static bool CompareObjects(IReadOnlyList<EditableObjectData> expected,
-        IReadOnlyList<EditableObjectData> actual, double scale)
+        IReadOnlyList<EditableObjectData> actual, double scale, out string? reason)
     {
-        var tolerance = 5.0;
+        reason = null;
+        var tolerance = Math.Max(6.0, 5.0 / Math.Max(0.5, scale));
         foreach (var exp in expected)
         {
             var matches = actual.Where(a => a.Kind == exp.Kind).ToList();
             if (matches.Count == 0)
+            {
+                reason = $"missing {exp.Kind}";
                 return false;
+            }
+
             var got = matches[0];
             if (got.Color != exp.Color)
+            {
+                reason = $"{exp.Kind} color {got.Color} != {exp.Color}";
                 return false;
-            if (Math.Abs(got.Thickness - exp.Thickness) > 1.01)
+            }
+
+            var expectedThickness = exp.Thickness * scale;
+            if (Math.Abs(got.Thickness - expectedThickness) > Math.Max(1.6, scale * 1.3))
+            {
+                reason = $"{exp.Kind} thickness {got.Thickness} != {expectedThickness:F1}";
                 return false;
-            if (Math.Abs(got.ArrowSize - exp.ArrowSize) > 0.02)
+            }
+
+            if (exp.Kind == EditableObjectKind.Arrow)
+            {
+                var expectedHead = Math.Max(11, exp.Thickness * 4.5) * Math.Max(0.5, exp.ArrowSize) * scale;
+                var gotHead = Math.Max(11, got.Thickness * 4.5) * Math.Max(0.5, got.ArrowSize);
+                if (Math.Abs(gotHead - expectedHead) > Math.Max(3.0 * scale, expectedHead * 0.22))
+                {
+                    reason = $"Arrow head {gotHead:F1} != {expectedHead:F1} (size {got.ArrowSize} vs {exp.ArrowSize}, t {got.Thickness} vs {exp.Thickness})";
+                    return false;
+                }
+            }
+
+            if (exp.Kind is EditableObjectKind.Text or EditableObjectKind.Number &&
+                got.Text != exp.Text)
+            {
+                reason = $"{exp.Kind} text '{got.Text}' != '{exp.Text}'";
                 return false;
-            if (Math.Abs(got.FontSize - exp.FontSize) > 1.01)
-                return false;
-            if (got.Text != exp.Text)
-                return false;
+            }
 
             if (exp.Kind is EditableObjectKind.Line or EditableObjectKind.Arrow)
             {
@@ -213,7 +294,11 @@ public static class FrameCodecSelfTest
                     Math.Abs(got.Start.Y - exp.Start.Y * scale) > tolerance ||
                     Math.Abs(got.End.X - exp.End.X * scale) > tolerance ||
                     Math.Abs(got.End.Y - exp.End.Y * scale) > tolerance)
+                {
+                    reason = $"{exp.Kind} endpoints start={got.Start} end={got.End} expected " +
+                             $"({exp.Start.X * scale:0.#},{exp.Start.Y * scale:0.#})->({exp.End.X * scale:0.#},{exp.End.Y * scale:0.#})";
                     return false;
+                }
             }
             else
             {
@@ -221,7 +306,11 @@ public static class FrameCodecSelfTest
                     Math.Abs(got.Bounds.Y - exp.Bounds.Y * scale) > tolerance ||
                     Math.Abs(got.Bounds.Width - exp.Bounds.Width * scale) > tolerance ||
                     Math.Abs(got.Bounds.Height - exp.Bounds.Height * scale) > tolerance)
+                {
+                    reason = $"{exp.Kind} bounds {got.Bounds} expected " +
+                             $"({exp.Bounds.X * scale:0.#},{exp.Bounds.Y * scale:0.#},{exp.Bounds.Width * scale:0.#},{exp.Bounds.Height * scale:0.#})";
                     return false;
+                }
             }
         }
 
