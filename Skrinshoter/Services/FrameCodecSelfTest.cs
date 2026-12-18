@@ -105,11 +105,12 @@ public static class FrameCodecSelfTest
             File.WriteAllBytes(Path.Combine(dir, "common-ui.png"), commonPng);
             var commonDecoded = EditableFrameCodec.Decode(LoadBitmap(commonPng));
             var commonCount = commonDecoded?.Objects.Count ?? 0;
-            Write($"negative-common-colors: decoded={commonCount}/0 (informational, shapes in colors close to the palette can give false positives)");
+            Write($"negative-common-colors: decoded={commonCount}/0 {(commonCount == 0 ? "OK" : "FAIL")}");
             if (commonCount != 0)
             {
+                failed++;
                 foreach (var decoded in commonDecoded!.Objects)
-                    Write($"  possible false {decoded.Kind} color={decoded.Color} bounds={decoded.Bounds} text='{decoded.Text}'");
+                    Write($"  false {decoded.Kind} color={decoded.Color} bounds={decoded.Bounds} text='{decoded.Text}'");
             }
 
             // Проверка полного цикла редактора: открытие сохранённого изображения,

@@ -918,6 +918,9 @@ public static class EditableFrameCodec
                     var compLoose = looseMask != null
                         ? BuildComponent(labels, looseMask, label, bx, by, bw, bh)
                         : null;
+                    if (compLoose != null && compLoose.Pixels.Count > 20 &&
+                        comp.Pixels.Count < compLoose.Pixels.Count * 0.03)
+                        continue;
                     var dummyRing = new RingInfo { Scale = 3.0 };
                     var result = ReconstructShape(comp, compLoose, dummyRing, colorIndex, bgrBytes,
                         grayBytes, width, height, colorMasks.MaskBytes);
@@ -1333,8 +1336,8 @@ public static class EditableFrameCodec
                 return (data.End - data.Start).Length >= Math.Max(10, module * 7.0);
             case EditableObjectKind.Rectangle:
             case EditableObjectKind.Ellipse:
-                return data.Bounds.Width >= Math.Max(4, module * 1.8) &&
-                       data.Bounds.Height >= Math.Max(4, module * 1.8);
+                return data.Bounds.Width >= Math.Max(12, module * 1.8) &&
+                       data.Bounds.Height >= Math.Max(12, module * 1.8);
             case EditableObjectKind.Number:
                 return data.Bounds.Width >= Math.Max(10, module * 3.0) &&
                        data.Bounds.Height >= Math.Max(10, module * 3.0);
@@ -1605,6 +1608,9 @@ public static class EditableFrameCodec
         var isArrow = Math.Max(maxFirst, maxSecond) > Math.Max(Median(firstWidths), Median(secondWidths)) * 1.9 + 1.5;
         var tailWidths = maxSecond > maxFirst ? firstWidths : secondWidths;
         var thickness = Math.Max(1, Math.Round(Median(tailWidths)));
+        // Реальная толщина аннотации ограничена слайдером (1–12) с запасом на масштаб.
+        if (thickness > 24)
+            return null;
         var headEndPositive = maxSecond > maxFirst;
 
         if (!isArrow)
