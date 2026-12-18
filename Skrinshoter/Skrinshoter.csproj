@@ -23,6 +23,12 @@
     <Resource Include="Assets\app.ico" />
   </ItemGroup>
 
+  <ItemGroup>
+    <PackageReference Include="OpenCvSharp4" Version="4.14.0.20261127" />
+    <PackageReference Include="OpenCvSharp4.runtime.win" Version="4.14.0.20261127" />
+    <PackageReference Include="ZXing.Net" Version="0.16.11" />
+  </ItemGroup>
+
   <Target Name="RenameAppHostToCyrillic" AfterTargets="Publish">
     <Copy SourceFiles="$(PublishDir)Skrinshoter.exe" DestinationFiles="$(PublishDir)Скриншотер.exe" />
     <Delete Files="$(PublishDir)Skrinshoter.exe" />

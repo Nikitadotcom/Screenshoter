@@ -37,33 +37,53 @@ public enum EditorTool
 /// </summary>
 public partial class EditorWindow : Window
 {
-    private static readonly Color[] Palette =
+    private static readonly Color[] Palette = EditableFrameCodec.Palette;
+
+    private enum ElementKind
     {
-        Color.FromRgb(0xFF, 0x3B, 0x30),
-        Colors.White,
-        Color.FromRgb(0xFF, 0xCC, 0x00),
-        Color.FromRgb(0x34, 0xC7, 0x59),
-        Color.FromRgb(0x00, 0x7A, 0xFF),
-        Color.FromRgb(0xAF, 0x52, 0xDE),
-        Color.FromRgb(0xFF, 0x95, 0x00),
-        Color.FromRgb(0x32, 0xAD, 0xE6),
-        Color.FromRgb(0x1C, 0x1C, 0x1E)
-    };
+        Pen,
+        Marker,
+        Line,
+        Arrow,
+        Rectangle,
+        Ellipse,
+        Text,
+        Number,
+        Blur,
+        PastedImage
+    }
+
+    private sealed class ElementInfo
+    {
+        public ElementKind Kind { get; init; }
+        public Color Color { get; set; }
+        public double Thickness { get; set; }
+        public double FontSize { get; set; }
+        public double ArrowSize { get; set; } = 1.0;
+        public Point Start { get; set; }
+        public Point End { get; set; }
+    }
+
+    private sealed record ElementState(
+        Color Color, double Thickness, double FontSize, double ArrowSize, Point Start, Point End);
 
     private Brush SwatchOutline => (Brush)FindResource("SwatchOutlineBrush");
 
     private BitmapSource _image;
     private readonly AppSettings _settings;
-    private readonly Drawing.Bitmap _sourceBitmap;
+    private Drawing.Bitmap _sourceBitmap;
     private readonly Stack<IEditorAction> _undo = new();
     private readonly Stack<IEditorAction> _redo = new();
     private readonly List<ToggleButton> _toolButtons = new();
     private readonly List<Border> _swatches = new();
+    private readonly Dictionary<UIElement, ElementInfo> _elementInfo = new();
 
     private EditorTool _tool = EditorTool.Pen;
     private Color _color = Palette[0];
     private double _thickness = 2;
     private double _fontSize = 32;
+    private double _arrowSize = 1.0;
+    private bool _syncingToolbar;
     private bool _isDrawing;
     private Point _dragStart;
     private Shape? _draftShape;
@@ -84,6 +104,18 @@ public partial class EditorWindow : Window
     private Border? _rotateHandle;
     private Line? _rotateLine;
     private Border? _deleteHandle;
+    private Border? _startPointHandle;
+    private Border? _endPointHandle;
+    private bool _isEndpointDragging;
+    private string? _endpointHandleTag;
+    private UIElement? _endpointElement;
+    private ElementState? _endpointOldState;
+    private bool _thicknessDragActive;
+    private UIElement? _thicknessDragElement;
+    private ElementState? _thicknessDragOldState;
+    private bool _arrowSizeDragActive;
+    private UIElement? _arrowSizeDragElement;
+    private ElementState? _arrowSizeDragOldState;
     private TransformGroup? _activeTransform;
     private ScaleTransform? _activeScale;
     private RotateTransform? _activeRotate;
@@ -107,19 +139,31 @@ public partial class EditorWindow : Window
     public EditorWindow(BitmapSource image, AppSettings settings)
     {
         InitializeComponent();
-        _image = image;
         _settings = settings;
-        _sourceBitmap = ToDrawingBitmap(image);
 
-        BaseImage.Source = image;
-        CanvasHost.Width = image.PixelWidth;
-        CanvasHost.Height = image.PixelHeight;
-        DrawCanvas.Width = image.PixelWidth;
-        DrawCanvas.Height = image.PixelHeight;
-        SelectionLayer.Width = image.PixelWidth;
-        SelectionLayer.Height = image.PixelHeight;
-        TextLayer.Width = image.PixelWidth;
-        TextLayer.Height = image.PixelHeight;
+        var restoredObjects = new List<EditableObjectData>();
+        var decoded = EditableFrameCodec.Decode(image);
+        if (decoded != null && decoded.Objects.Count > 0)
+        {
+            restoredObjects.AddRange(decoded.Objects);
+            _image = decoded.BaseImage;
+        }
+        else
+        {
+            _image = image;
+        }
+
+        _sourceBitmap = ToDrawingBitmap(_image);
+
+        BaseImage.Source = _image;
+        CanvasHost.Width = _image.PixelWidth;
+        CanvasHost.Height = _image.PixelHeight;
+        DrawCanvas.Width = _image.PixelWidth;
+        DrawCanvas.Height = _image.PixelHeight;
+        SelectionLayer.Width = _image.PixelWidth;
+        SelectionLayer.Height = _image.PixelHeight;
+        TextLayer.Width = _image.PixelWidth;
+        TextLayer.Height = _image.PixelHeight;
 
         _selectionBorder = new Rectangle
         {
@@ -143,6 +187,11 @@ public partial class EditorWindow : Window
 
         Loaded += (_, _) => PlaceWithinScreen();
 
+        ThicknessSlider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler(ThicknessSlider_DragStarted));
+        ThicknessSlider.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler(ThicknessSlider_DragCompleted));
+        ArrowSizeSlider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler(ArrowSizeSlider_DragStarted));
+        ArrowSizeSlider.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler(ArrowSizeSlider_DragCompleted));
+
         _toolButtons.AddRange(new[]
         {
             SelectToolButton, PenToolButton, LineToolButton, ArrowToolButton, RectToolButton, EllipseToolButton,
@@ -153,6 +202,13 @@ public partial class EditorWindow : Window
         SetTool(EditorTool.Pen);
         UpdateUndoButtons();
         UpdateStatus();
+
+        if (restoredObjects.Count > 0)
+        {
+            RestoreObjects(restoredObjects);
+            RefreshEditableFrames();
+        }
+
         Closing += (_, _) =>
         {
             try
@@ -264,6 +320,29 @@ public partial class EditorWindow : Window
             e.Handled = true;
         };
         SelectionLayer.Children.Add(_deleteHandle);
+
+        _startPointHandle = CreateEndpointHandle("start", "Потянуть начало", accent);
+        _endPointHandle = CreateEndpointHandle("end", "Потянуть конец", accent);
+    }
+
+    private Border CreateEndpointHandle(string tag, string tooltip, Brush accent)
+    {
+        var handle = new Border
+        {
+            Width = 16,
+            Height = 16,
+            CornerRadius = new CornerRadius(8),
+            Background = Brushes.White,
+            BorderBrush = accent,
+            BorderThickness = new Thickness(2),
+            Visibility = Visibility.Collapsed,
+            Cursor = Cursors.Cross,
+            Tag = tag,
+            ToolTip = tooltip
+        };
+        handle.MouseLeftButtonDown += EndpointHandle_MouseLeftButtonDown;
+        SelectionLayer.Children.Add(handle);
+        return handle;
     }
 
     private static Cursor HandleCursor(string tag) => tag switch
@@ -280,9 +359,6 @@ public partial class EditorWindow : Window
     private void UpdateSelectionOverlay(Rect rect)
     {
         var size = SelectionHandleSize;
-        var half = size / 2;
-        var maxX = Math.Max(half, DrawCanvas.Width - half);
-        var maxY = Math.Max(half, DrawCanvas.Height - half);
 
         void Place(Border? handle, double x, double y, double handleSize)
         {
@@ -304,58 +380,113 @@ public partial class EditorWindow : Window
         var centerX = rect.Left + rect.Width / 2;
         var centerY = rect.Top + rect.Height / 2;
 
-        Place(_resizeHandles[0], left, top, size);
-        Place(_resizeHandles[1], centerX, top, size);
-        Place(_resizeHandles[2], right, top, size);
-        Place(_resizeHandles[3], right, centerY, size);
-        Place(_resizeHandles[4], right, bottom, size);
-        Place(_resizeHandles[5], centerX, bottom, size);
-        Place(_resizeHandles[6], left, bottom, size);
-        Place(_resizeHandles[7], left, centerY, size);
+        _selectionBorder.Visibility = Visibility.Collapsed;
 
-        var rotateSize = Math.Max(16, size * 1.45);
-        var rotateY = top - size * 2;
-        if (rotateY < rotateSize / 2)
-            rotateY = top + rotateSize / 2;
-        Place(_rotateHandle, centerX, rotateY, rotateSize);
-        if (_rotateHandle != null)
+        var info = GetSelectedInfo();
+        var isLinear = info != null && info.Kind is ElementKind.Line or ElementKind.Arrow;
+
+        if (isLinear)
         {
-            _rotateHandle.Child = new System.Windows.Shapes.Path
+            foreach (var handle in _resizeHandles)
+                handle.Visibility = Visibility.Collapsed;
+            if (_rotateHandle != null)
+                _rotateHandle.Visibility = Visibility.Collapsed;
+            if (_rotateLine != null)
+                _rotateLine.Visibility = Visibility.Collapsed;
+            if (_deleteHandle != null)
+                _deleteHandle.Visibility = Visibility.Collapsed;
+
+            if (_selectedElement != null && info != null)
             {
-                Data = Geometry.Parse("M 5,4 A 5,5 0 1 1 4,10 M 5,4 V 1 M 5,4 H 8"),
-                Stroke = (Brush)FindResource("AccentBrush"),
-                StrokeThickness = 1.4,
-                StrokeStartLineCap = PenLineCap.Round,
-                StrokeEndLineCap = PenLineCap.Round,
-                Stretch = Stretch.Uniform,
-                Width = Math.Max(9, rotateSize * 0.62),
-                Height = Math.Max(9, rotateSize * 0.62),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            };
+                try
+                {
+                    var transform = _selectedElement.TransformToAncestor(DrawCanvas);
+                    var start = transform.Transform(info.Start);
+                    var end = transform.Transform(info.End);
+                    var endpointSize = Math.Max(14, Math.Min(24, size + 2));
+                    Place(_startPointHandle, start.X, start.Y, endpointSize);
+                    Place(_endPointHandle, end.X, end.Y, endpointSize);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Элемент мог быть удалён во время обновления.
+                }
+            }
         }
-
-        if (_rotateLine != null)
+        else
         {
-            _rotateLine.X1 = centerX;
-            _rotateLine.Y1 = top;
-            _rotateLine.X2 = centerX;
-            _rotateLine.Y2 = rotateY - rotateSize / 2;
-            _rotateLine.Stroke = (Brush)FindResource("AccentBrush");
-            _rotateLine.Visibility = Visibility.Visible;
+            if (_startPointHandle != null)
+                _startPointHandle.Visibility = Visibility.Collapsed;
+            if (_endPointHandle != null)
+                _endPointHandle.Visibility = Visibility.Collapsed;
+
+            Place(_resizeHandles[0], left, top, size);
+            Place(_resizeHandles[1], centerX, top, size);
+            Place(_resizeHandles[2], right, top, size);
+            Place(_resizeHandles[3], right, centerY, size);
+            Place(_resizeHandles[4], right, bottom, size);
+            Place(_resizeHandles[5], centerX, bottom, size);
+            Place(_resizeHandles[6], left, bottom, size);
+            Place(_resizeHandles[7], left, centerY, size);
+
+            var rotateSize = Math.Max(16, size * 1.45);
+            var rotateY = top - size * 2;
+            if (rotateY < rotateSize / 2)
+                rotateY = top + rotateSize / 2;
+            Place(_rotateHandle, centerX, rotateY, rotateSize);
+            if (_rotateHandle != null)
+            {
+                _rotateHandle.Child = new System.Windows.Shapes.Path
+                {
+                    Data = Geometry.Parse("M 5,4 A 5,5 0 1 1 4,10 M 5,4 V 1 M 5,4 H 8"),
+                    Stroke = (Brush)FindResource("AccentBrush"),
+                    StrokeThickness = 1.4,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    Stretch = Stretch.Uniform,
+                    Width = Math.Max(9, rotateSize * 0.62),
+                    Height = Math.Max(9, rotateSize * 0.62),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+            }
+
+            if (_rotateLine != null)
+            {
+                _rotateLine.X1 = centerX;
+                _rotateLine.Y1 = top;
+                _rotateLine.X2 = centerX;
+                _rotateLine.Y2 = rotateY - rotateSize / 2;
+                _rotateLine.Stroke = (Brush)FindResource("AccentBrush");
+                _rotateLine.Visibility = Visibility.Visible;
+            }
         }
 
-        var deleteSize = Math.Max(20, size * 1.7);
-        var deleteX = Math.Clamp(right - deleteSize / 2, deleteSize / 2,
-            Math.Max(deleteSize / 2, DrawCanvas.Width - deleteSize / 2));
-        var deleteY = top - size * 2;
-        if (deleteY < deleteSize / 2)
-            deleteY = top + deleteSize / 2;
-        Place(_deleteHandle, deleteX, deleteY, deleteSize);
+        if (!isLinear)
+        {
+            var deleteSize = Math.Max(20, size * 1.7);
+            var deleteX = Math.Clamp(right - deleteSize / 2, deleteSize / 2,
+                Math.Max(deleteSize / 2, DrawCanvas.Width - deleteSize / 2));
+            var deleteY = top - size * 2;
+            if (deleteY < deleteSize / 2)
+                deleteY = top + deleteSize / 2;
+            Place(_deleteHandle, deleteX, deleteY, deleteSize);
+        }
     }
+
+    private static bool UsesLayoutBounds(UIElement element) =>
+        element is PixelTextElement or PixelNumberElement;
 
     private static Rect GetLocalContentBounds(UIElement element)
     {
+        if (UsesLayoutBounds(element))
+        {
+            var fe = (FrameworkElement)element;
+            return new Rect(0, 0,
+                Math.Max(1, double.IsNaN(fe.Width) || fe.Width <= 0 ? fe.RenderSize.Width : fe.Width),
+                Math.Max(1, double.IsNaN(fe.Height) || fe.Height <= 0 ? fe.RenderSize.Height : fe.Height));
+        }
+
         var bounds = VisualTreeHelper.GetDescendantBounds(element);
         if (bounds.IsEmpty)
             bounds = new Rect(0, 0, Math.Max(1, element.RenderSize.Width),
@@ -397,9 +528,7 @@ public partial class EditorWindow : Window
 
     private Rect GetElementBounds(UIElement element)
     {
-        var bounds = VisualTreeHelper.GetDescendantBounds(element);
-        if (bounds.IsEmpty)
-            bounds = new Rect(0, 0, element.RenderSize.Width, element.RenderSize.Height);
+        var bounds = GetLocalContentBounds(element);
         return element.TransformToAncestor(DrawCanvas).TransformBounds(bounds);
     }
 
@@ -467,16 +596,69 @@ public partial class EditorWindow : Window
         e.Handled = true;
     }
 
+    private void EndpointHandle_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_selectedElement == null || sender is not Border { Tag: string tag })
+            return;
+
+        if (GetSelectedInfo() is not { Kind: ElementKind.Line or ElementKind.Arrow } info)
+            return;
+
+        _isEndpointDragging = true;
+        _endpointHandleTag = tag;
+        _endpointElement = _selectedElement;
+        _endpointOldState = CaptureElementState(info);
+        _isResizing = false;
+        _isRotating = false;
+        _isMovingElement = false;
+        SelectionLayer.CaptureMouse();
+        e.Handled = true;
+    }
+
     private void SelectionLayer_MouseMove(object sender, MouseEventArgs e)
     {
         if (!SelectionLayer.IsMouseCaptured || _selectedElement == null)
             return;
 
         var point = ClampPoint(e.GetPosition(DrawCanvas));
-        if (_isResizing)
+        if (_isEndpointDragging)
+            UpdateEndpointDrag(point);
+        else if (_isResizing)
             ResizeSelectedElement(point);
         else if (_isRotating)
             RotateSelectedElement(point);
+    }
+
+    private void UpdateEndpointDrag(Point point)
+    {
+        if (_endpointElement == null || !_elementInfo.TryGetValue(_endpointElement, out var info))
+            return;
+
+        Point local;
+        try
+        {
+            local = _endpointElement.TransformToAncestor(DrawCanvas).Inverse.Transform(point);
+        }
+        catch (InvalidOperationException)
+        {
+            return;
+        }
+
+        local = new Point(
+            Math.Clamp(local.X, 0, DrawCanvas.Width),
+            Math.Clamp(local.Y, 0, DrawCanvas.Height));
+
+        var other = _endpointHandleTag == "start" ? info.End : info.Start;
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0)
+            local = ConstrainLinePoint(other, local);
+
+        if (_endpointHandleTag == "start")
+            info.Start = local;
+        else
+            info.End = local;
+
+        ApplyInfo(_endpointElement, info);
+        UpdateSelectionBorder();
     }
 
     private void ResizeSelectedElement(Point point)
@@ -547,6 +729,26 @@ public partial class EditorWindow : Window
         if (!SelectionLayer.IsMouseCaptured)
             return;
 
+        if (_isEndpointDragging)
+        {
+            if (_endpointElement != null && _endpointOldState != null &&
+                _elementInfo.TryGetValue(_endpointElement, out var info))
+            {
+                var newState = CaptureElementState(info);
+                if (newState != _endpointOldState)
+                    PushElementAction(_endpointElement, _endpointOldState, newState);
+            }
+
+            _isEndpointDragging = false;
+            _endpointHandleTag = null;
+            _endpointElement = null;
+            _endpointOldState = null;
+            SelectionLayer.ReleaseMouseCapture();
+            UpdateSelectionBorder();
+            e.Handled = true;
+            return;
+        }
+
         if ((_isResizing || _isRotating) && _activeTransform != null)
         {
             var end = CaptureTransformState(_activeTransform);
@@ -594,28 +796,57 @@ public partial class EditorWindow : Window
         _redo.Clear();
         ClearSelection();
         UpdateUndoButtons();
+        RefreshEditableFrames();
     }
 
     private void PlaceWithinScreen()
     {
         try
         {
+            // Меряем панели без ограничения по ширине: тулбар должен остаться
+            // в одну строку, а не переноситься поверх изображения.
+            RootGrid.UpdateLayout();
+            Toolbar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            ActionBar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            var toolbarSize = Toolbar.DesiredSize;
+            var actionSize = ActionBar.DesiredSize;
+            Toolbar.InvalidateMeasure();
+            ActionBar.InvalidateMeasure();
+            RootGrid.UpdateLayout();
+
             var screen = ScreenInfo.GetCursorWorkArea();
             var dpi = VisualTreeHelper.GetDpi(this);
-            var imageWidth = Math.Max(1, _image.PixelWidth / dpi.DpiScaleX);
-            var imageHeight = Math.Max(1, _image.PixelHeight / dpi.DpiScaleY);
-            const double sideFrame = 20;
-            const double topFrame = 32;
-            var maxWidth = Math.Max(1, screen.Width - sideFrame);
-            var maxHeight = Math.Max(1, screen.Height - topFrame);
-            var scale = Math.Min(1.0, Math.Min(maxWidth / imageWidth, maxHeight / imageHeight));
-            var width = Math.Max(320, imageWidth * scale + sideFrame);
-            var height = Math.Max(150, imageHeight * scale + topFrame);
-            var left = screen.Left + (screen.Width - width) / 2;
-            var top = screen.Top + (screen.Height - height) / 2;
+
+            // Отступы и рамки вокруг изображения (в DIP, как в XAML).
+            // DesiredSize панелей уже включает их Margin.
+            const double imageFrameWidth = 8 + 6 + 3;
+            const double imageFrameHeight = 4 + 4 + 3;
+            const double topBar = 28;
+
+            var chromeWidthDip = imageFrameWidth + actionSize.Width;
+            var chromeHeightDip = topBar + imageFrameHeight + toolbarSize.Height;
+            var chromeWidth = chromeWidthDip * dpi.DpiScaleX;
+            var chromeHeight = chromeHeightDip * dpi.DpiScaleY;
+
+            var maxImageWidth = Math.Max(1, screen.Width - chromeWidth);
+            var maxImageHeight = Math.Max(1, screen.Height - chromeHeight);
+            var scale = Math.Min(1.0, Math.Min(maxImageWidth / _image.PixelWidth,
+                maxImageHeight / _image.PixelHeight));
+
+            var widthPx = _image.PixelWidth * scale + chromeWidth;
+            var heightPx = _image.PixelHeight * scale + chromeHeight;
+
+            // Тулбар размещается в колонке изображения: окно не должно быть уже него.
+            var minWidthPx = (toolbarSize.Width + actionSize.Width) * dpi.DpiScaleX;
+            widthPx = Math.Max(widthPx, minWidthPx);
+            widthPx = Math.Min(widthPx, screen.Width);
+            heightPx = Math.Min(heightPx, screen.Height);
+
+            var left = screen.Left + (screen.Width - widthPx) / 2;
+            var top = screen.Top + (screen.Height - heightPx) / 2;
             var hwnd = new WindowInteropHelper(this).Handle;
             SetWindowPos(hwnd, new IntPtr(-1), (int)Math.Round(left), (int)Math.Round(top),
-                (int)Math.Round(width), (int)Math.Round(height), 0x0010 | 0x0040);
+                (int)Math.Round(widthPx), (int)Math.Round(heightPx), 0x0010 | 0x0040);
             Activate();
         }
         catch
@@ -694,17 +925,20 @@ public partial class EditorWindow : Window
         if (chosen is null || _customSwatch == null)
             return;
 
-        _color = chosen.Value;
-        _customSwatch.Background = new SolidColorBrush(_color);
-        UpdateSwatchSelection();
-        UpdateStatus();
+        _customSwatch.Background = new SolidColorBrush(chosen.Value);
+        ApplyColor(chosen.Value);
     }
 
-    private void SetColor(Color color)
+    private void SetColor(Color color) => ApplyColor(color);
+
+    private void ApplyColor(Color color)
     {
         _color = color;
         UpdateSwatchSelection();
         UpdateStatus();
+
+        if (GetSelectedInfo() is { } info && SupportsColor(info.Kind))
+            ApplyToSelected(i => i.Color = color);
     }
 
     private void UpdateSwatchSelection()
@@ -720,6 +954,466 @@ public partial class EditorWindow : Window
 
         if (_customSwatch != null)
             _customSwatch.BorderBrush = paletteMatch ? SwatchOutline : (Brush)FindResource("TextBrush");
+
+        UpdateColorIndicator();
+    }
+
+    /// <summary>
+    /// Кнопка «Цвет» показывает текущий выбранный цвет, чтобы он был виден без
+    /// открытия палитры.
+    /// </summary>
+    private void UpdateColorIndicator()
+    {
+        var fill = new SolidColorBrush(_color);
+        fill.Freeze();
+        ColorIndicator.Fill = fill;
+
+        var stroke = new SolidColorBrush(GetContrastColor(_color));
+        stroke.Freeze();
+        ColorIndicator.Stroke = stroke;
+    }
+
+    private static Color GetContrastColor(Color color)
+    {
+        var luminance = (0.299 * color.R + 0.587 * color.G + 0.114 * color.B) / 255.0;
+        return luminance > 0.6 ? Color.FromRgb(0x1C, 0x1C, 0x1E) : Colors.White;
+    }
+
+    private ElementInfo? GetSelectedInfo() =>
+        _selectedElement != null && _elementInfo.TryGetValue(_selectedElement, out var info) ? info : null;
+
+    private ElementInfo NewElementInfo(ElementKind kind) => new()
+    {
+        Kind = kind,
+        Color = _color,
+        Thickness = _thickness,
+        FontSize = _fontSize,
+        ArrowSize = _arrowSize
+    };
+
+    private static ElementState CaptureElementState(ElementInfo info) =>
+        new(info.Color, info.Thickness, info.FontSize, info.ArrowSize, info.Start, info.End);
+
+    private static bool SupportsColor(ElementKind kind) =>
+        kind is not (ElementKind.Blur or ElementKind.PastedImage);
+
+    private static bool SupportsThickness(ElementKind kind) =>
+        kind is ElementKind.Pen or ElementKind.Marker or ElementKind.Line or ElementKind.Arrow
+            or ElementKind.Rectangle or ElementKind.Ellipse;
+
+    private static bool SupportsFontSize(ElementKind kind) => kind == ElementKind.Text;
+
+    private static bool SupportsArrowSize(ElementKind kind) => kind == ElementKind.Arrow;
+
+    private bool ApplyToSelected(Action<ElementInfo> mutate, bool pushUndo = true)
+    {
+        if (_selectedElement == null || !_elementInfo.TryGetValue(_selectedElement, out var info))
+            return false;
+
+        var oldState = CaptureElementState(info);
+        mutate(info);
+        var newState = CaptureElementState(info);
+        if (newState == oldState)
+            return false;
+
+        ApplyInfo(_selectedElement, info);
+        if (pushUndo)
+            PushElementAction(_selectedElement, oldState, newState);
+        UpdateSelectionBorder();
+        return true;
+    }
+
+    private void PushElementAction(UIElement element, ElementState oldState, ElementState newState)
+    {
+        if (oldState == newState)
+            return;
+
+        _undo.Push(new ElementPropertyAction(this, element, oldState, newState));
+        _redo.Clear();
+        UpdateUndoButtons();
+    }
+
+    private void ApplyElementState(UIElement element, ElementState state)
+    {
+        if (!_elementInfo.TryGetValue(element, out var info))
+            return;
+
+        info.Color = state.Color;
+        info.Thickness = state.Thickness;
+        info.FontSize = state.FontSize;
+        info.ArrowSize = state.ArrowSize;
+        info.Start = state.Start;
+        info.End = state.End;
+        ApplyInfo(element, info);
+
+        if (ReferenceEquals(_selectedElement, element))
+        {
+            SyncToolbarFromElement(element);
+            UpdateSelectionBorder();
+        }
+
+        RefreshEditableFrames();
+    }
+
+    private void ApplyInfo(UIElement element, ElementInfo info)
+    {
+        var brush = new SolidColorBrush(info.Color);
+        brush.Freeze();
+
+        switch (info.Kind)
+        {
+            case ElementKind.Pen when element is Polyline pen:
+                pen.Stroke = brush;
+                pen.StrokeThickness = info.Thickness;
+                break;
+            case ElementKind.Marker when element is Polyline marker:
+                marker.Stroke = brush;
+                marker.StrokeThickness = Math.Max(8, info.Thickness * 5);
+                break;
+            case ElementKind.Line when element is Line line:
+                line.Stroke = brush;
+                line.StrokeThickness = info.Thickness;
+                line.X1 = info.Start.X;
+                line.Y1 = info.Start.Y;
+                line.X2 = info.End.X;
+                line.Y2 = info.End.Y;
+                break;
+            case ElementKind.Arrow when element is Canvas arrow:
+                UpdateArrowVisual(arrow, info);
+                break;
+            case ElementKind.Rectangle or ElementKind.Ellipse when element is Shape shape:
+                shape.Stroke = brush;
+                shape.StrokeThickness = info.Thickness;
+                break;
+            case ElementKind.Text when element is PixelTextElement text:
+                text.Color = info.Color;
+                text.FontSize = info.FontSize;
+                text.UpdateSize();
+                break;
+            case ElementKind.Number when element is PixelNumberElement number:
+                number.Color = info.Color;
+                break;
+        }
+    }
+
+    private static double ArrowHeadSize(ElementInfo info) =>
+        Math.Max(11, info.Thickness * 4.5) * Math.Max(0.5, info.ArrowSize);
+
+    private static void UpdateArrowVisual(Canvas group, ElementInfo info)
+    {
+        var start = info.Start;
+        var end = info.End;
+        var vector = end - start;
+        var length = vector.Length;
+        if (length < 0.01)
+            return;
+
+        var direction = vector / length;
+        var perpendicular = new Vector(-direction.Y, direction.X);
+        var head = Math.Min(ArrowHeadSize(info), Math.Max(2, length * 0.9));
+        var lineEnd = end - direction * (head * 0.55);
+        var brush = new SolidColorBrush(info.Color);
+        brush.Freeze();
+
+        Line line;
+        Polygon polygon;
+        if (group.Children.Count >= 2 && group.Children[0] is Line existingLine &&
+            group.Children[1] is Polygon existingPolygon)
+        {
+            line = existingLine;
+            polygon = existingPolygon;
+        }
+        else
+        {
+            group.Children.Clear();
+            line = new Line
+            {
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round
+            };
+            polygon = new Polygon();
+            group.Children.Add(line);
+            group.Children.Add(polygon);
+        }
+
+        line.X1 = start.X;
+        line.Y1 = start.Y;
+        line.X2 = lineEnd.X;
+        line.Y2 = lineEnd.Y;
+        line.Stroke = brush;
+        line.StrokeThickness = info.Thickness;
+
+        polygon.Fill = brush;
+        polygon.Points = new PointCollection
+        {
+            end,
+            end - direction * head + perpendicular * (head * 0.45),
+            end - direction * head - perpendicular * (head * 0.45)
+        };
+    }
+
+    private static Canvas CreateArrow(ElementInfo info)
+    {
+        var canvas = new Canvas();
+        UpdateArrowVisual(canvas, info);
+        return canvas;
+    }
+
+    private void SyncToolbarFromElement(UIElement element)
+    {
+        if (!_elementInfo.TryGetValue(element, out var info))
+            return;
+        if (info.Kind is ElementKind.Blur or ElementKind.PastedImage)
+            return;
+
+        _syncingToolbar = true;
+        try
+        {
+            _color = info.Color;
+            _thickness = info.Thickness;
+            _fontSize = info.FontSize;
+            _arrowSize = info.ArrowSize;
+            UpdateSwatchSelection();
+
+            if (ThicknessSlider != null && Math.Abs(ThicknessSlider.Value - _thickness) > 0.001)
+                ThicknessSlider.Value = _thickness;
+            if (ThicknessText != null)
+                ThicknessText.Text = ((int)Math.Round(_thickness)).ToString();
+
+            if (ArrowSizeSlider != null && Math.Abs(ArrowSizeSlider.Value - _arrowSize) > 0.001)
+                ArrowSizeSlider.Value = _arrowSize;
+            if (ArrowSizeText != null)
+            {
+                ArrowSizeText.Text = _arrowSize.ToString("0.0",
+                    System.Globalization.CultureInfo.InvariantCulture) + "×";
+            }
+
+            if (FontSizeCombo != null)
+            {
+                foreach (var item in FontSizeCombo.Items.OfType<ComboBoxItem>())
+                {
+                    if (item.Content != null &&
+                        double.TryParse(item.Content.ToString(), out var size) &&
+                        Math.Abs(size - _fontSize) < 0.01)
+                    {
+                        if (!ReferenceEquals(FontSizeCombo.SelectedItem, item))
+                            FontSizeCombo.SelectedItem = item;
+                        break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _syncingToolbar = false;
+        }
+
+        UpdateStatus();
+    }
+
+    private void RestoreObjects(IReadOnlyList<EditableObjectData> objects)
+    {
+        foreach (var data in objects)
+        {
+            var brush = new SolidColorBrush(data.Color);
+            brush.Freeze();
+
+            UIElement? element = null;
+            ElementInfo? info = null;
+
+            switch (data.Kind)
+            {
+                case EditableObjectKind.Line:
+                    element = new Line
+                    {
+                        X1 = data.Start.X,
+                        Y1 = data.Start.Y,
+                        X2 = data.End.X,
+                        Y2 = data.End.Y,
+                        Stroke = brush,
+                        StrokeThickness = data.Thickness,
+                        StrokeStartLineCap = PenLineCap.Round,
+                        StrokeEndLineCap = PenLineCap.Round
+                    };
+                    info = new ElementInfo
+                    {
+                        Kind = ElementKind.Line,
+                        Color = data.Color,
+                        Thickness = data.Thickness,
+                        FontSize = data.FontSize,
+                        ArrowSize = data.ArrowSize,
+                        Start = data.Start,
+                        End = data.End
+                    };
+                    break;
+
+                case EditableObjectKind.Arrow:
+                    info = new ElementInfo
+                    {
+                        Kind = ElementKind.Arrow,
+                        Color = data.Color,
+                        Thickness = data.Thickness,
+                        FontSize = data.FontSize,
+                        ArrowSize = data.ArrowSize,
+                        Start = data.Start,
+                        End = data.End
+                    };
+                    element = CreateArrow(info);
+                    break;
+
+                case EditableObjectKind.Rectangle:
+                case EditableObjectKind.Ellipse:
+                {
+                    Shape shape = data.Kind == EditableObjectKind.Rectangle
+                        ? new Rectangle()
+                        : new Ellipse();
+                    shape.Stroke = brush;
+                    shape.StrokeThickness = data.Thickness;
+                    shape.Fill = Brushes.Transparent;
+                    shape.Width = Math.Max(1, data.Bounds.Width);
+                    shape.Height = Math.Max(1, data.Bounds.Height);
+                    Canvas.SetLeft(shape, data.Bounds.X);
+                    Canvas.SetTop(shape, data.Bounds.Y);
+                    info = new ElementInfo
+                    {
+                        Kind = data.Kind == EditableObjectKind.Rectangle
+                            ? ElementKind.Rectangle
+                            : ElementKind.Ellipse,
+                        Color = data.Color,
+                        Thickness = data.Thickness,
+                        FontSize = data.FontSize,
+                        ArrowSize = data.ArrowSize
+                    };
+                    element = shape;
+                    break;
+                }
+
+                case EditableObjectKind.Text:
+                {
+                    var text = new PixelTextElement
+                    {
+                        Text = data.Text,
+                        Color = data.Color,
+                        FontSize = data.FontSize
+                    };
+                    text.UpdateSize();
+                    Canvas.SetLeft(text, data.Bounds.X);
+                    Canvas.SetTop(text, data.Bounds.Y);
+                    info = new ElementInfo
+                    {
+                        Kind = ElementKind.Text,
+                        Color = data.Color,
+                        Thickness = data.Thickness,
+                        FontSize = data.FontSize,
+                        ArrowSize = data.ArrowSize
+                    };
+                    element = text;
+                    break;
+                }
+
+                case EditableObjectKind.Number:
+                {
+                    var width = Math.Max(1, data.Bounds.Width);
+                    var height = Math.Max(1, data.Bounds.Height);
+                    var diameter = Math.Min(width, height);
+                    var number = new PixelNumberElement
+                    {
+                        Text = data.Text,
+                        Color = data.Color,
+                        Diameter = diameter
+                    };
+                    Canvas.SetLeft(number, data.Bounds.X + (width - diameter) / 2.0);
+                    Canvas.SetTop(number, data.Bounds.Y + (height - diameter) / 2.0);
+                    info = new ElementInfo
+                    {
+                        Kind = ElementKind.Number,
+                        Color = data.Color,
+                        Thickness = data.Thickness,
+                        FontSize = data.FontSize,
+                        ArrowSize = data.ArrowSize
+                    };
+                    element = number;
+                    break;
+                }
+            }
+
+            if (element != null && info != null)
+            {
+                DrawCanvas.Children.Add(element);
+                _elementInfo[element] = info;
+            }
+        }
+
+        _undo.Clear();
+        _redo.Clear();
+        UpdateUndoButtons();
+        DrawCanvas.UpdateLayout();
+    }
+
+    private EditableObjectData? CreateEditableObjectData(UIElement element, ElementInfo info)
+    {
+        EditableObjectKind kind;
+        switch (info.Kind)
+        {
+            case ElementKind.Line:
+                kind = EditableObjectKind.Line;
+                break;
+            case ElementKind.Arrow:
+                kind = EditableObjectKind.Arrow;
+                break;
+            case ElementKind.Rectangle:
+                kind = EditableObjectKind.Rectangle;
+                break;
+            case ElementKind.Ellipse:
+                kind = EditableObjectKind.Ellipse;
+                break;
+            case ElementKind.Text:
+                kind = EditableObjectKind.Text;
+                break;
+            case ElementKind.Number:
+                kind = EditableObjectKind.Number;
+                break;
+            default:
+                return null;
+        }
+
+        var bounds = GetElementBounds(element);
+        if (bounds.IsEmpty || bounds.Width < 0.5 || bounds.Height < 0.5)
+            return null;
+
+        var data = new EditableObjectData
+        {
+            Kind = kind,
+            Color = info.Color,
+            Thickness = info.Thickness,
+            ArrowSize = info.ArrowSize,
+            FontSize = info.FontSize,
+            Bounds = bounds
+        };
+
+        if (info.Kind is ElementKind.Line or ElementKind.Arrow)
+        {
+            var transform = element.TransformToAncestor(DrawCanvas);
+            data.Start = transform.Transform(info.Start);
+            data.End = transform.Transform(info.End);
+        }
+        else if (info.Kind == ElementKind.Text && element is PixelTextElement pixelText)
+        {
+            data.Text = pixelText.Text;
+        }
+        else if (info.Kind == ElementKind.Number && element is PixelNumberElement pixelNumber)
+        {
+            data.Text = pixelNumber.Text;
+        }
+
+        return data;
+    }
+
+    private IReadOnlyList<EditableFrameVisual> BuildCurrentFrames() =>
+        Array.Empty<EditableFrameVisual>();
+
+    private void RefreshEditableFrames()
+    {
     }
 
     private void ToolButton_Checked(object sender, RoutedEventArgs e)
@@ -762,7 +1456,86 @@ public partial class EditorWindow : Window
         _thickness = Math.Max(1, e.NewValue);
         if (ThicknessText != null)
             ThicknessText.Text = ((int)Math.Round(_thickness)).ToString();
+        if (_syncingToolbar)
+            return;
+
+        if (GetSelectedInfo() is { } info && SupportsThickness(info.Kind))
+        {
+            if (_thicknessDragActive && ReferenceEquals(_thicknessDragElement, _selectedElement))
+                ApplyToSelected(i => i.Thickness = _thickness, pushUndo: false);
+            else
+                ApplyToSelected(i => i.Thickness = _thickness);
+        }
         UpdateStatus();
+    }
+
+    private void ArrowSizeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        _arrowSize = Math.Max(0.5, e.NewValue);
+        if (ArrowSizeText != null)
+        {
+            ArrowSizeText.Text = _arrowSize.ToString("0.0",
+                System.Globalization.CultureInfo.InvariantCulture) + "×";
+        }
+        if (_syncingToolbar)
+            return;
+
+        if (GetSelectedInfo() is { } info && SupportsArrowSize(info.Kind))
+        {
+            if (_arrowSizeDragActive && ReferenceEquals(_arrowSizeDragElement, _selectedElement))
+                ApplyToSelected(i => i.ArrowSize = _arrowSize, pushUndo: false);
+            else
+                ApplyToSelected(i => i.ArrowSize = _arrowSize);
+        }
+        UpdateStatus();
+    }
+
+    private void ThicknessSlider_DragStarted(object sender, DragStartedEventArgs e)
+    {
+        if (GetSelectedInfo() is { } info && SupportsThickness(info.Kind))
+        {
+            _thicknessDragActive = true;
+            _thicknessDragElement = _selectedElement;
+            _thicknessDragOldState = CaptureElementState(info);
+        }
+    }
+
+    private void ThicknessSlider_DragCompleted(object sender, DragCompletedEventArgs e)
+    {
+        if (_thicknessDragActive && _thicknessDragElement != null &&
+            _thicknessDragOldState != null &&
+            _elementInfo.TryGetValue(_thicknessDragElement, out var info))
+        {
+            PushElementAction(_thicknessDragElement, _thicknessDragOldState, CaptureElementState(info));
+        }
+
+        _thicknessDragActive = false;
+        _thicknessDragElement = null;
+        _thicknessDragOldState = null;
+    }
+
+    private void ArrowSizeSlider_DragStarted(object sender, DragStartedEventArgs e)
+    {
+        if (GetSelectedInfo() is { } info && SupportsArrowSize(info.Kind))
+        {
+            _arrowSizeDragActive = true;
+            _arrowSizeDragElement = _selectedElement;
+            _arrowSizeDragOldState = CaptureElementState(info);
+        }
+    }
+
+    private void ArrowSizeSlider_DragCompleted(object sender, DragCompletedEventArgs e)
+    {
+        if (_arrowSizeDragActive && _arrowSizeDragElement != null &&
+            _arrowSizeDragOldState != null &&
+            _elementInfo.TryGetValue(_arrowSizeDragElement, out var info))
+        {
+            PushElementAction(_arrowSizeDragElement, _arrowSizeDragOldState, CaptureElementState(info));
+        }
+
+        _arrowSizeDragActive = false;
+        _arrowSizeDragElement = null;
+        _arrowSizeDragOldState = null;
     }
 
     private void FontSizeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -771,6 +1544,11 @@ public partial class EditorWindow : Window
             double.TryParse(item.Content.ToString(), out var size))
         {
             _fontSize = size;
+            if (_syncingToolbar)
+                return;
+
+            if (GetSelectedInfo() is { } info && SupportsFontSize(info.Kind))
+                ApplyToSelected(i => i.FontSize = size);
         }
     }
 
@@ -989,7 +1767,8 @@ public partial class EditorWindow : Window
             if (_draftPolyline.Points.Count < 2)
                 DrawCanvas.Children.Remove(_draftPolyline);
             else
-                Commit(_draftPolyline);
+                Commit(_draftPolyline, NewElementInfo(
+                    _tool == EditorTool.Marker ? ElementKind.Marker : ElementKind.Pen));
             _draftPolyline = null;
             return;
         }
@@ -1006,12 +1785,15 @@ public partial class EditorWindow : Window
             if (_tool == EditorTool.Arrow)
             {
                 DrawCanvas.Children.Remove(shape);
-                var arrow = CreateArrow(_dragStart, end);
-                if (arrow != null)
-                {
-                    DrawCanvas.Children.Add(arrow);
-                    Commit(arrow);
-                }
+                if (Distance(_dragStart, end) < 5)
+                    return;
+
+                var arrowInfo = NewElementInfo(ElementKind.Arrow);
+                arrowInfo.Start = _dragStart;
+                arrowInfo.End = end;
+                var arrow = CreateArrow(arrowInfo);
+                DrawCanvas.Children.Add(arrow);
+                Commit(arrow, arrowInfo);
                 return;
             }
 
@@ -1027,7 +1809,10 @@ public partial class EditorWindow : Window
                 return;
             }
 
-            Commit(shape);
+            var lineInfo = NewElementInfo(ElementKind.Line);
+            lineInfo.Start = _dragStart;
+            lineInfo.End = end;
+            Commit(shape, lineInfo);
             return;
         }
 
@@ -1036,7 +1821,7 @@ public partial class EditorWindow : Window
             DrawCanvas.Children.Remove(shape);
             var blur = CreateBlur(_dragStart, point);
             if (blur != null)
-                Commit(blur);
+                Commit(blur, NewElementInfo(ElementKind.Blur));
             return;
         }
 
@@ -1048,7 +1833,8 @@ public partial class EditorWindow : Window
             return;
         }
 
-        Commit(shape);
+        Commit(shape, NewElementInfo(
+            _tool == EditorTool.Rectangle ? ElementKind.Rectangle : ElementKind.Ellipse));
     }
 
     private void HandleSelectMouseDown(MouseButtonEventArgs e)
@@ -1135,6 +1921,7 @@ public partial class EditorWindow : Window
     private void SelectElement(UIElement element)
     {
         _selectedElement = element;
+        SyncToolbarFromElement(element);
         UpdateSelectionBorder();
         _selectionBorder.Visibility = Visibility.Visible;
     }
@@ -1153,6 +1940,7 @@ public partial class EditorWindow : Window
             _selectionBorder.Height = Math.Max(2, rect.Height + 4);
             _selectionBorder.Visibility = Visibility.Visible;
             UpdateSelectionOverlay(rect);
+            RefreshEditableFrames();
         }
         catch (Exception ex)
         {
@@ -1184,6 +1972,14 @@ public partial class EditorWindow : Window
             _rotateLine.Visibility = Visibility.Collapsed;
         if (_deleteHandle != null)
             _deleteHandle.Visibility = Visibility.Collapsed;
+        if (_startPointHandle != null)
+            _startPointHandle.Visibility = Visibility.Collapsed;
+        if (_endPointHandle != null)
+            _endPointHandle.Visibility = Visibility.Collapsed;
+        _isEndpointDragging = false;
+        _endpointHandleTag = null;
+        _endpointElement = null;
+        _endpointOldState = null;
     }
 
     private void UpdateBox(Shape shape, Point point)
@@ -1194,49 +1990,6 @@ public partial class EditorWindow : Window
         Canvas.SetTop(shape, top);
         shape.Width = Math.Abs(point.X - _dragStart.X);
         shape.Height = Math.Abs(point.Y - _dragStart.Y);
-    }
-
-    private Canvas? CreateArrow(Point start, Point end)
-    {
-        var vector = end - start;
-        var length = vector.Length;
-        if (length < 5)
-            return null;
-
-        var direction = vector / length;
-        var perpendicular = new Vector(-direction.Y, direction.X);
-        var head = Math.Max(11, _thickness * 4.5);
-        var lineEnd = end - direction * (head * 0.55);
-        var brush = new SolidColorBrush(_color);
-        brush.Freeze();
-
-        var line = new Line
-        {
-            X1 = start.X,
-            Y1 = start.Y,
-            X2 = lineEnd.X,
-            Y2 = lineEnd.Y,
-            Stroke = brush,
-            StrokeThickness = _thickness,
-            StrokeStartLineCap = PenLineCap.Round,
-            StrokeEndLineCap = PenLineCap.Round
-        };
-
-        var polygon = new Polygon
-        {
-            Fill = brush,
-            Points = new PointCollection
-            {
-                end,
-                end - direction * head + perpendicular * (head * 0.45),
-                end - direction * head - perpendicular * (head * 0.45)
-            }
-        };
-
-        var group = new Canvas();
-        group.Children.Add(line);
-        group.Children.Add(polygon);
-        return group;
     }
 
     private System.Windows.Controls.Image? CreateBlur(Point start, Point end)
@@ -1293,38 +2046,26 @@ public partial class EditorWindow : Window
     private void AddNumber(Point point)
     {
         var size = Math.Clamp(_image.PixelHeight * 0.035, 26, 72);
-        var brush = new SolidColorBrush(_color);
-        brush.Freeze();
 
-        var grid = new Grid { Width = size, Height = size };
-        var ellipse = new Ellipse
-        {
-            Fill = brush,
-            Stroke = Brushes.White,
-            StrokeThickness = Math.Max(1.5, size * 0.05)
-        };
-        var text = new TextBlock
+        var number = new PixelNumberElement
         {
             Text = (_numberCounter++).ToString(),
-            Foreground = Brushes.White,
-            FontSize = size * 0.46,
-            FontWeight = FontWeights.Bold,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
+            Color = _color,
+            Diameter = size
         };
-        grid.Children.Add(ellipse);
-        grid.Children.Add(text);
-        Canvas.SetLeft(grid, point.X - size / 2);
-        Canvas.SetTop(grid, point.Y - size / 2);
-        DrawCanvas.Children.Add(grid);
-        Commit(grid);
+        Canvas.SetLeft(number, point.X - size / 2);
+        Canvas.SetTop(number, point.Y - size / 2);
+        DrawCanvas.Children.Add(number);
+        Commit(number, NewElementInfo(ElementKind.Number));
     }
 
-    private void Commit(UIElement element)
+    private void Commit(UIElement element, ElementInfo info)
     {
+        _elementInfo[element] = info;
         _undo.Push(new AddElementAction(this, element));
         _redo.Clear();
         UpdateUndoButtons();
+        RefreshEditableFrames();
     }
 
     private void Undo_Click(object sender, RoutedEventArgs e) => Undo();
@@ -1342,6 +2083,7 @@ public partial class EditorWindow : Window
         action.Undo();
         _redo.Push(action);
         UpdateUndoButtons();
+        RefreshEditableFrames();
     }
 
     private void Redo()
@@ -1353,6 +2095,7 @@ public partial class EditorWindow : Window
         action.Redo();
         _undo.Push(action);
         UpdateUndoButtons();
+        RefreshEditableFrames();
     }
 
     private void TextLayer_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -1439,19 +2182,21 @@ public partial class EditorWindow : Window
         if (string.IsNullOrWhiteSpace(text))
             return;
 
-        var block = new TextBlock
+        var color = foreground is SolidColorBrush foregroundBrush ? foregroundBrush.Color : _color;
+        var block = new PixelTextElement
         {
             Text = text,
-            FontFamily = box.FontFamily,
-            FontSize = fontSize,
-            Foreground = foreground,
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = Math.Max(140, _image.PixelWidth - left - 8)
+            Color = color,
+            FontSize = fontSize
         };
+        block.UpdateSize();
         Canvas.SetLeft(block, left);
         Canvas.SetTop(block, top);
         DrawCanvas.Children.Add(block);
-        Commit(block);
+        var info = NewElementInfo(ElementKind.Text);
+        info.FontSize = fontSize;
+        info.Color = color;
+        Commit(block, info);
     }
 
     private void CancelText()
@@ -1490,6 +2235,8 @@ public partial class EditorWindow : Window
     private Point ClampPoint(Point point) => new(
         Math.Clamp(point.X, 0, DrawCanvas.Width),
         Math.Clamp(point.Y, 0, DrawCanvas.Height));
+
+    internal BitmapSource RenderForSelfTest() => RenderFlattened();
 
     private BitmapSource RenderFlattened()
     {
@@ -1549,6 +2296,43 @@ public partial class EditorWindow : Window
         {
             StatusText.Text = "Ошибка копирования: " + ex.Message;
         }
+    }
+
+    /// <summary>
+    /// Вставляет изображение из буфера обмена объектом поверх снимка.
+    /// </summary>
+    private void PasteImage()
+    {
+        var source = ScreenshotSaver.TryGetClipboardImage();
+        if (source == null)
+        {
+            StatusText.Text = "В буфере обмена нет изображения";
+            return;
+        }
+
+        var maxWidth = Math.Max(32, _image.PixelWidth - 16);
+        var maxHeight = Math.Max(32, _image.PixelHeight - 16);
+        var scale = Math.Min(1.0, Math.Min(maxWidth / (double)source.PixelWidth,
+            maxHeight / (double)source.PixelHeight));
+        var width = Math.Max(1, source.PixelWidth * scale);
+        var height = Math.Max(1, source.PixelHeight * scale);
+
+        var image = new System.Windows.Controls.Image
+        {
+            Source = source,
+            Width = width,
+            Height = height,
+            Stretch = Stretch.Fill
+        };
+        Canvas.SetLeft(image, (_image.PixelWidth - width) / 2);
+        Canvas.SetTop(image, (_image.PixelHeight - height) / 2);
+        DrawCanvas.Children.Add(image);
+        DrawCanvas.UpdateLayout();
+        Commit(image, NewElementInfo(ElementKind.PastedImage));
+        SetTool(EditorTool.Select);
+        SelectElement(image);
+        UpdateSelectionBorder();
+        StatusText.Text = "Изображение вставлено из буфера";
     }
 
     private void Save_Click(object sender, RoutedEventArgs e) => Save();
@@ -1722,6 +2506,10 @@ public partial class EditorWindow : Window
                     Copy();
                     e.Handled = true;
                     return;
+                case Key.V:
+                    PasteImage();
+                    e.Handled = true;
+                    return;
                 case Key.S:
                     Save();
                     e.Handled = true;
@@ -1816,6 +2604,27 @@ public partial class EditorWindow : Window
             if (!_owner.DrawCanvas.Children.Contains(_element))
                 _owner.DrawCanvas.Children.Add(_element);
         }
+    }
+
+    private sealed class ElementPropertyAction : IEditorAction
+    {
+        private readonly EditorWindow _owner;
+        private readonly UIElement _element;
+        private readonly ElementState _oldState;
+        private readonly ElementState _newState;
+
+        public ElementPropertyAction(EditorWindow owner, UIElement element,
+            ElementState oldState, ElementState newState)
+        {
+            _owner = owner;
+            _element = element;
+            _oldState = oldState;
+            _newState = newState;
+        }
+
+        public void Undo() => _owner.ApplyElementState(_element, _oldState);
+
+        public void Redo() => _owner.ApplyElementState(_element, _newState);
     }
 
     private sealed record TransformState(double ScaleX, double ScaleY, double Angle, double X, double Y);

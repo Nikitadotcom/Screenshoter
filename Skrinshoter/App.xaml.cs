@@ -25,6 +25,17 @@ public partial class App : Application
             return;
         }
 
+        if (e.Args.Any(arg => arg.Equals("--frametest", StringComparison.OrdinalIgnoreCase)))
+        {
+            var outputDir = GetOptionValue(e.Args, "--out");
+            Dispatcher.InvokeAsync(() =>
+            {
+                var code = FrameCodecSelfTest.Run(outputDir);
+                Shutdown(code);
+            });
+            return;
+        }
+
         try
         {
             _mutex = new Mutex(true, "Skrinshoter.SingleInstance", out _ownsMutex);
@@ -80,7 +91,7 @@ public partial class App : Application
             return;
 
         var command = args[0].ToLowerInvariant();
-        if (command is not ("--region" or "--window" or "--full" or "--record" or "--record-full" or "--settings" or "--edit-video"))
+        if (command is not ("--region" or "--window" or "--full" or "--record" or "--record-full" or "--settings" or "--edit-video" or "--edit-image"))
             return;
 
         Dispatcher.InvokeAsync(async () =>
@@ -108,6 +119,9 @@ public partial class App : Application
                     break;
                 case "--edit-video":
                     _controller.ShowVideoEditor(args.Length > 1 ? args[1] : null);
+                    break;
+                case "--edit-image":
+                    _controller.OpenImageInEditor(args.Length > 1 ? args[1] : null);
                     break;
             }
         });

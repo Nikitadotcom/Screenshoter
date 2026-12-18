@@ -52,6 +52,36 @@ public static class ScreenshotSaver
         return false;
     }
 
+    /// <summary>
+    /// Пытается прочитать изображение из буфера обмена. Буфер часто бывает
+    /// занят другим приложением, поэтому делаем несколько попыток.
+    /// </summary>
+    public static BitmapSource? TryGetClipboardImage()
+    {
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            try
+            {
+                if (!System.Windows.Clipboard.ContainsImage())
+                    return null;
+
+                var image = System.Windows.Clipboard.GetImage();
+                if (image == null)
+                    return null;
+
+                if (image.CanFreeze)
+                    image.Freeze();
+                return image;
+            }
+            catch
+            {
+                Thread.Sleep(70);
+            }
+        }
+
+        return null;
+    }
+
     public static void OpenFile(string path)
     {
         try
