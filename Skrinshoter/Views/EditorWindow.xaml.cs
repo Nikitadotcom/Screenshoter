@@ -37,18 +37,7 @@ public enum EditorTool
 /// </summary>
 public partial class EditorWindow : Window
 {
-    private static readonly Color[] Palette =
-    {
-        Color.FromRgb(0xFF, 0x3B, 0x30),
-        Colors.White,
-        Color.FromRgb(0xFF, 0xCC, 0x00),
-        Color.FromRgb(0x34, 0xC7, 0x59),
-        Color.FromRgb(0x00, 0x7A, 0xFF),
-        Color.FromRgb(0xAF, 0x52, 0xDE),
-        Color.FromRgb(0xFF, 0x95, 0x00),
-        Color.FromRgb(0x32, 0xAD, 0xE6),
-        Color.FromRgb(0x1C, 0x1C, 0x1E)
-    };
+    private static readonly Color[] Palette = EditableFrameCodec.Palette;
 
     private enum ElementKind
     {
@@ -83,7 +72,6 @@ public partial class EditorWindow : Window
     private BitmapSource _image;
     private readonly AppSettings _settings;
     private Drawing.Bitmap _sourceBitmap;
-    private EditableFrameLayer? _frameLayer;
     private readonly Stack<IEditorAction> _undo = new();
     private readonly Stack<IEditorAction> _redo = new();
     private readonly List<ToggleButton> _toolButtons = new();
@@ -176,14 +164,6 @@ public partial class EditorWindow : Window
         SelectionLayer.Height = _image.PixelHeight;
         TextLayer.Width = _image.PixelWidth;
         TextLayer.Height = _image.PixelHeight;
-
-        _frameLayer = new EditableFrameLayer
-        {
-            Width = _image.PixelWidth,
-            Height = _image.PixelHeight,
-            IsHitTestVisible = false
-        };
-        CanvasHost.Children.Insert(1, _frameLayer);
 
         _selectionBorder = new Rectangle
         {
@@ -1429,32 +1409,11 @@ public partial class EditorWindow : Window
         return data;
     }
 
-    private IReadOnlyList<EditableFrameVisual> BuildCurrentFrames()
-    {
-        if (!_settings.EmbedEditableFrames)
-            return Array.Empty<EditableFrameVisual>();
-
-        var list = new List<EditableObjectData>();
-        foreach (var child in DrawCanvas.Children)
-        {
-            if (child is UIElement element && _elementInfo.TryGetValue(element, out var info))
-            {
-                var data = CreateEditableObjectData(element, info);
-                if (data != null)
-                    list.Add(data);
-            }
-        }
-
-        return EditableFrameCodec.BuildFrames(list);
-    }
+    private IReadOnlyList<EditableFrameVisual> BuildCurrentFrames() =>
+        Array.Empty<EditableFrameVisual>();
 
     private void RefreshEditableFrames()
     {
-        if (_frameLayer == null)
-            return;
-
-        DrawCanvas.UpdateLayout();
-        _frameLayer.SetFrames(BuildCurrentFrames());
     }
 
     private void ToolButton_Checked(object sender, RoutedEventArgs e)
@@ -2288,14 +2247,11 @@ public partial class EditorWindow : Window
         var height = _image.PixelHeight;
         var background = DrawCanvas.Background;
         DrawCanvas.Background = null;
-        var frames = BuildCurrentFrames();
         var visual = new DrawingVisual();
         try
         {
             using var dc = visual.RenderOpen();
             dc.DrawImage(_image, new Rect(0, 0, width, height));
-            if (frames.Count > 0)
-                EditableFrameCodec.DrawFrames(dc, frames);
             var brush = new VisualBrush(DrawCanvas)
             {
                 Stretch = Stretch.None,

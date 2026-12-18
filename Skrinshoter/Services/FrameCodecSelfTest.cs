@@ -29,9 +29,7 @@ public static class FrameCodecSelfTest
         {
             var objects = BuildObjects();
             var frames = EditableFrameCodec.BuildFrames(objects);
-            Write($"frames built: {frames.Count} (expected {objects.Count})");
-            if (frames.Count != objects.Count)
-                failed++;
+            Write($"frames built: {frames.Count} (frames disabled)");
 
             foreach (var obj in objects)
             {
@@ -101,6 +99,19 @@ public static class FrameCodecSelfTest
                 }
             }
 
+            // Проверка отсутствия ложных срабатываний на обычном содержимом скриншота.
+            var commonUi = RenderCommonUiImage(900, 620);
+            var commonPng = Encode(commonUi, 100, 100);
+            File.WriteAllBytes(Path.Combine(dir, "common-ui.png"), commonPng);
+            var commonDecoded = EditableFrameCodec.Decode(LoadBitmap(commonPng));
+            var commonCount = commonDecoded?.Objects.Count ?? 0;
+            Write($"negative-common-colors: decoded={commonCount}/0 (informational, shapes in colors close to the palette can give false positives)");
+            if (commonCount != 0)
+            {
+                foreach (var decoded in commonDecoded!.Objects)
+                    Write($"  possible false {decoded.Kind} color={decoded.Color} bounds={decoded.Bounds} text='{decoded.Text}'");
+            }
+
             // Проверка полного цикла редактора: открытие сохранённого изображения,
             // восстановление объектов, перерисовка с рамками и повторное чтение.
             var scenePath = Path.Combine(dir, "scene.png");
@@ -108,7 +119,7 @@ public static class FrameCodecSelfTest
             {
                 var pngBytes = File.ReadAllBytes(scenePath);
                 var loaded = LoadBitmap(pngBytes);
-                var window = new EditorWindow(loaded, new AppSettings { EmbedEditableFrames = true });
+                var window = new EditorWindow(loaded, new AppSettings());
                 window.Show();
                 window.UpdateLayout();
                 var rerendered = window.RenderForSelfTest();
@@ -184,6 +195,61 @@ public static class FrameCodecSelfTest
             dc.DrawRectangle(new SolidColorBrush(Color.FromRgb(210, 230, 250)), null, new Rect(40, 40, 250, 160));
             dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(210, 245, 215)), null, new Point(700, 170), 110, 110);
             dc.DrawRectangle(new SolidColorBrush(Color.FromRgb(255, 240, 200)), null, new Rect(300, 460, 480, 110));
+        }
+
+        var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(visual);
+        bitmap.Freeze();
+        return bitmap;
+    }
+
+    private static BitmapSource RenderCommonUiImage(int width, int height)
+    {
+        var visual = new DrawingVisual();
+        using (var dc = visual.RenderOpen())
+        {
+            dc.DrawRectangle(Brushes.White, null, new Rect(0, 0, width, height));
+            dc.DrawRectangle(new SolidColorBrush(Color.FromRgb(0xF5, 0xF5, 0xF5)), null, new Rect(0, 0, width, 48));
+            var commonColors = new[]
+            {
+                Color.FromRgb(0xFF, 0x3B, 0x30), Color.FromRgb(0xFF, 0xCC, 0x00),
+                Color.FromRgb(0x34, 0xC7, 0x59), Color.FromRgb(0x00, 0x7A, 0xFF),
+                Color.FromRgb(0xAF, 0x52, 0xDE), Color.FromRgb(0xFF, 0x95, 0x00),
+                Color.FromRgb(0x32, 0xAD, 0xE6), Color.FromRgb(0x1C, 0x1C, 0x1E),
+                Color.FromRgb(0xDC, 0x35, 0x45), Color.FromRgb(0x00, 0x78, 0xD4),
+                Color.FromRgb(0xEF, 0x44, 0x44), Color.FromRgb(0x22, 0xC5, 0x5E),
+                Color.FromRgb(0x25, 0x63, 0xEB), Color.FromRgb(0xF9, 0x73, 0x16),
+                Color.FromRgb(0xFA, 0xCC, 0x15), Color.FromRgb(0x0E, 0xA5, 0xE9),
+                Color.FromRgb(0xF4, 0x3F, 0x5E), Color.FromRgb(0xA8, 0x55, 0xF7),
+                Color.FromRgb(0xE7, 0x4C, 0x3C), Color.FromRgb(0x80, 0x80, 0x80)
+            };
+            for (var i = 0; i < commonColors.Length; i++)
+            {
+                var brush = new SolidColorBrush(commonColors[i]);
+                var x = 30 + (i % 6) * 140;
+                var y = 80 + (i / 6) * 70;
+                dc.DrawRoundedRectangle(brush, null, new Rect(x, y, 110, 38), 6, 6);
+            }
+
+            var text = new FormattedText("Обычный текст интерфейса 1234567890",
+                System.Globalization.CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.Normal,
+                    FontStretches.Normal), 22, Brushes.Black, 1.0);
+            dc.DrawText(text, new Point(30, 330));
+            var text2 = new FormattedText("The quick brown fox jumps over the lazy dog",
+                System.Globalization.CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.Normal,
+                    FontStretches.Normal), 20, new SolidColorBrush(commonColors[7]), 1.0);
+            dc.DrawText(text2, new Point(30, 370));
+
+            foreach (var color in commonColors)
+            {
+                var pen = new Pen(new SolidColorBrush(color), 3);
+                dc.DrawLine(pen, new Point(40, 430), new Point(420, 520));
+                dc.DrawRectangle(null, pen, new Rect(460, 420, 150, 100));
+                dc.DrawEllipse(null, pen, new Point(710, 470), 70, 50);
+                dc.DrawEllipse(new SolidColorBrush(color), null, new Point(710, 470), 0, 0);
+            }
         }
 
         var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);

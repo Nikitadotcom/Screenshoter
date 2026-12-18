@@ -63,7 +63,6 @@ public partial class SettingsWindow : Window
         OpenEditorCheck.IsChecked = s.OpenEditorAfterCapture;
         SaveToFolderCheck.IsChecked = s.SaveScreenshotToFolder;
         CopyClipboardCheck.IsChecked = s.CopyScreenshotToClipboard;
-        EmbedFramesCheck.IsChecked = s.EmbedEditableFrames;
 
         VideoPathBox.Text = s.VideoSavePath;
         SelectComboByContent(FpsCombo, s.VideoFps.ToString(), 2);
@@ -301,7 +300,6 @@ public partial class SettingsWindow : Window
             s.OpenEditorAfterCapture = OpenEditorCheck.IsChecked == true;
             s.SaveScreenshotToFolder = SaveToFolderCheck.IsChecked == true;
             s.CopyScreenshotToClipboard = CopyClipboardCheck.IsChecked == true;
-            s.EmbedEditableFrames = EmbedFramesCheck.IsChecked == true;
 
             s.VideoSavePath = string.IsNullOrWhiteSpace(VideoPathBox.Text)
                 ? AppSettings.DefaultVideosPath()

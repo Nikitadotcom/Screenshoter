@@ -245,15 +245,6 @@
                                 </StackPanel>
                             </Border>
 
-                            <Border Style="{StaticResource Card}">
-                                <StackPanel>
-                                    <TextBlock Style="{StaticResource SectionTitle}" Text="Редактируемость скриншотов" />
-                                    <CheckBox x:Name="EmbedFramesCheck" Style="{StaticResource DarkCheckBox}"
-                                              Content="Сохранять рамки редактируемости на скриншотах" />
-                                    <TextBlock Style="{StaticResource SectionHint}" Margin="0,10,0,0"
-                                               Text="Рамки вокруг стрелок, фигур, текста и нумерации позволяют открыть сохранённый скриншот (в том числе скриншот скриншота) и снова редактировать эти элементы. Отключите для чистых изображений без рамок." />
-                                </StackPanel>
-                            </Border>
                         </StackPanel>
                     </ScrollViewer>
                 </TabItem>

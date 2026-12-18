@@ -62,17 +62,19 @@ public static class EditableFrameCodec
     public const double FrameWidth = 3.0;
     public const double CheckerModule = 3.0;
 
+    // Редкие оттенки, визуально близкие к привычной палитре. Используются как
+    // маркер для восстановления фигур без рамок.
     public static readonly WpfColor[] Palette =
     {
-        WpfColor.FromRgb(0xFF, 0x3B, 0x30),
-        Colors.White,
-        WpfColor.FromRgb(0xFF, 0xCC, 0x00),
-        WpfColor.FromRgb(0x34, 0xC7, 0x59),
-        WpfColor.FromRgb(0x00, 0x7A, 0xFF),
-        WpfColor.FromRgb(0xAF, 0x52, 0xDE),
-        WpfColor.FromRgb(0xFF, 0x95, 0x00),
-        WpfColor.FromRgb(0x32, 0xAD, 0xE6),
-        WpfColor.FromRgb(0x1C, 0x1C, 0x1E)
+        WpfColor.FromRgb(0xFF, 0x24, 0x50), // красно-розовый
+        WpfColor.FromRgb(0xF3, 0xE6, 0xFF), // светлый лавандовый
+        WpfColor.FromRgb(0xF0, 0xD9, 0x5A), // жёлтый
+        WpfColor.FromRgb(0x1F, 0xD1, 0x7C), // мятно-зелёный
+        WpfColor.FromRgb(0x0A, 0x5B, 0xD6), // синий
+        WpfColor.FromRgb(0xC1, 0x3B, 0xE8), // фиолетовый
+        WpfColor.FromRgb(0xFF, 0x8A, 0x5C), // оранжево-коралловый
+        WpfColor.FromRgb(0x00, 0xC4, 0xB3), // бирюзовый
+        WpfColor.FromRgb(0x15, 0x14, 0x2B)  // тёмный индиго
     };
 
     private static readonly byte[][] PaletteBgr =
@@ -123,31 +125,20 @@ public static class EditableFrameCodec
         !double.IsInfinity(r.Width) && !double.IsInfinity(r.Height) &&
         r.Width >= 0.5 && r.Height >= 0.5;
 
-    public static IReadOnlyList<EditableFrameVisual> BuildFrames(IEnumerable<EditableObjectData> objects)
-    {
-        var frames = new List<EditableFrameVisual>();
-        foreach (var data in objects)
-        {
-            var frame = BuildFrame(data);
-            if (frame != null)
-                frames.Add(frame);
-        }
-
-        return frames;
-    }
+    public static IReadOnlyList<EditableFrameVisual> BuildFrames(IEnumerable<EditableObjectData> objects) =>
+        Array.Empty<EditableFrameVisual>();
 
     public static void DrawFrames(DrawingContext dc, IEnumerable<EditableFrameVisual> frames)
     {
-        var brush = CheckerBrush.Value;
-        foreach (var frame in frames)
-        {
-            if (frame.RingGeometry == null)
-                continue;
-            dc.DrawGeometry(brush, null, frame.RingGeometry);
-        }
     }
 
     public static EditableFrameVisual? BuildFrame(EditableObjectData data)
+    {
+        // Рамки отключены: объекты ищутся по цвету и форме.
+        return null;
+    }
+
+    private static EditableFrameVisual? BuildFrameLegacy(EditableObjectData data)
     {
         if (!IsCoreKind(data.Kind))
             return null;
@@ -417,8 +408,6 @@ public static class EditableFrameCodec
             using var mask = new Mat(gray.Rows, gray.Cols, MatType.CV_8UC1, Scalar.All(0));
             foreach (var obj in ctx.Objects)
             {
-                using var ringMask = RenderRingMask(obj, gray.Cols, gray.Rows);
-                Cv2.BitwiseOr(mask, ringMask, mask);
                 DrawObjectMask(mask, obj);
             }
 
@@ -619,7 +608,7 @@ public static class EditableFrameCodec
         var thresholds = new int[Palette.Length];
         for (var i = 0; i < thresholds.Length; i++)
         {
-            thresholds[i] = i == 1 ? 8 : i == 8 ? 26 : 70;
+            thresholds[i] = i == 1 ? 8 : i == 8 ? 30 : 70;
         }
 
         var total = width * height;
@@ -760,143 +749,204 @@ public static class EditableFrameCodec
         using var bgrClone = bgr.Clone();
         var bgrBytes = ExtractBytes(bgrClone);
         var grayBytes = ExtractBytes(gray);
+        using var colorMasks = BuildColorMasks(bgrBytes, width, height);
 
-        // Pass 1: геометрические фигуры, стрелки, линии, номера.
-        using (var colorMasks = BuildColorMasks(bgrBytes, width, height))
+        bool InsideOccupied(int bx, int by, int bw, int bh)
         {
-            foreach (var colorIndex in ColorOrder)
+            var ccx = bx + bw / 2.0;
+            var ccy = by + bh / 2.0;
+            return ctx.Occupied.Any(r => r.Contains(ccx, ccy));
+        }
+
+        // Pass 1: номера (заполненный круг с пиксельной цифрой).
+        foreach (var colorIndex in ColorOrder)
+        {
+            var strictMask = colorMasks.Masks[colorIndex];
+            Mat? looseMask = null;
+            Mat? dilated = null;
+            var workMask = strictMask;
+            var connectivity = colorIndex == 1 ? PixelConnectivity.Connectivity4 : PixelConnectivity.Connectivity8;
+            if (colorIndex != 1 && colorIndex != 8)
             {
-                var strictMask = colorMasks.Masks[colorIndex];
-                var labels = new Mat();
-                var stats = new Mat();
-                var centroids = new Mat();
-                var connectivity = colorIndex == 1 ? PixelConnectivity.Connectivity4 : PixelConnectivity.Connectivity8;
-                var workMask = strictMask;
-                Mat? dilated = null;
-                Mat? looseMask = null;
-                var ringMaskSource = strictMask;
-                if (colorIndex != 1 && colorIndex != 8)
-                {
-                    looseMask = BuildLooseMask(bgrBytes, width, height, colorIndex, 125);
-                    dilated = new Mat();
-                    using var dilateKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new CvSize(3, 3));
-                    Cv2.Dilate(looseMask, dilated, dilateKernel, iterations: 1);
-                    workMask = dilated;
-                    ringMaskSource = looseMask;
-                    connectivity = PixelConnectivity.Connectivity8;
-                }
-
-                var count = Cv2.ConnectedComponentsWithStats(workMask, labels, stats, centroids, connectivity);
-                using (labels)
-                using (stats)
-                using (centroids)
-                {
-                    for (var label = 1; label < count; label++)
-                    {
-                        var bx = stats.At<int>(label, 0);
-                        var by = stats.At<int>(label, 1);
-                        var bw = stats.At<int>(label, 2);
-                        var bh = stats.At<int>(label, 3);
-                        var area = stats.At<int>(label, 4);
-                        if (area < 6 || bw <= 2 || bh <= 2)
-                            continue;
-                        if ((long)area > (long)width * height * 0.45)
-                            continue;
-                        if ((bx <= 1 || by <= 1 || bx + bw >= width - 1 || by + bh >= height - 1) &&
-                            area > 4000)
-                            continue;
-                        var ccx = bx + bw / 2.0;
-                        var ccy = by + bh / 2.0;
-                        if (ctx.Occupied.Any(r => r.Contains(ccx, ccy)))
-                            continue;
-
-                        var ring = VerifyRing(bgrBytes, width, height, labels, strictMask, label,
-                            bx, by, bw, bh);
-                        if (ring == null)
-                            continue;
-                        // Одиночная клетка шахматки не может быть элементом.
-                        if (bw <= ring.Scale * 1.5 && bh <= ring.Scale * 1.5)
-                            continue;
-
-                        var comp = BuildComponent(labels, strictMask, label, bx, by, bw, bh);
-                        var compLoose = looseMask != null
-                            ? BuildComponent(labels, looseMask, label, bx, by, bw, bh)
-                            : null;
-                        var result = ReconstructShape(comp, compLoose, ring, colorIndex, bgrBytes, grayBytes,
-                            width, height, colorMasks.MaskBytes);
-                        if (result == null)
-                            continue;
-
-                        if (result.Data != null && !IsPlausibleShape(result.Data, ring.Scale))
-                            continue;
-
-                        if (result.Kind != null && result.Data != null)
-                        {
-                            ctx.Objects.Add(result.Data);
-                            ctx.Occupied.Add(Inflate(result.Data.Bounds, Math.Max(8, ring.Scale * 4)));
-                            if (ctx.Scale == null)
-                                ctx.Scale = ring.Scale / 3.0;
-                        }
-                    }
-                }
-
-                dilated?.Dispose();
-                looseMask?.Dispose();
+                looseMask = BuildLooseMask(bgrBytes, width, height, colorIndex,
+                    colorIndex == 2 ? 95 : 125);
+                dilated = new Mat();
+                using var dilateKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new CvSize(3, 3));
+                Cv2.Dilate(looseMask, dilated, dilateKernel, iterations: 1);
+                workMask = dilated;
+                connectivity = PixelConnectivity.Connectivity8;
             }
+
+            var labels = new Mat();
+            var stats = new Mat();
+            var centroids = new Mat();
+            var count = Cv2.ConnectedComponentsWithStats(workMask, labels, stats, centroids, connectivity);
+            using (labels)
+            using (stats)
+            using (centroids)
+            {
+                for (var label = 1; label < count; label++)
+                {
+                    var bx = stats.At<int>(label, 0);
+                    var by = stats.At<int>(label, 1);
+                    var bw = stats.At<int>(label, 2);
+                    var bh = stats.At<int>(label, 3);
+                    var area = stats.At<int>(label, 4);
+                    if (area < 20 || bw <= 3 || bh <= 3 || (long)area > (long)width * height * 0.45)
+                        continue;
+                    if (InsideOccupied(bx, by, bw, bh))
+                        continue;
+
+                    var numComp = BuildComponent(labels, looseMask ?? strictMask, label, bx, by, bw, bh);
+                    if (numComp.Pixels.Count < 20)
+                        continue;
+                    var numW = numComp.MaxX - numComp.MinX + 1;
+                    var numH = numComp.MaxY - numComp.MinY + 1;
+                    var aspect = numW / (double)Math.Max(1, numH);
+                    var fill = numComp.Pixels.Count / (double)Math.Max(1, numW * numH);
+                    if (aspect is <= 0.7 or >= 1.4 || fill <= 0.42 || numComp.MaxDist <= 5.5)
+                        continue;
+                    if (CountOccupiedCorners(numComp, numW, numH) > 1 || !IsRoundComponent(numComp))
+                        continue;
+
+                    var color = ResolveColor(bgrBytes, width, numComp, colorIndex);
+                    var number = DecodeNumber(numComp, color, numW, numH, 3.0, bgrBytes, grayBytes,
+                        width, height);
+                    if (number == null)
+                        continue;
+                    ctx.Objects.Add(number);
+                    ctx.Occupied.Add(Inflate(number.Bounds, Math.Max(6, number.Bounds.Width * 0.12)));
+                }
+            }
+
+            dilated?.Dispose();
+            looseMask?.Dispose();
         }
 
         // Pass 2: текст пиксельным шрифтом.
-        using (var colorMasks = BuildColorMasks(bgrBytes, width, height))
+        foreach (var colorIndex in ColorOrder)
         {
-            foreach (var colorIndex in ColorOrder)
+            var mask = colorMasks.Masks[colorIndex];
+            var labels = new Mat();
+            var stats = new Mat();
+            var centroids = new Mat();
+            var connectivity = colorIndex == 1 ? PixelConnectivity.Connectivity4 : PixelConnectivity.Connectivity8;
+            var count = Cv2.ConnectedComponentsWithStats(mask, labels, stats, centroids, connectivity);
+            using (labels)
+            using (stats)
+            using (centroids)
             {
-                var mask = colorMasks.Masks[colorIndex];
-                var labels = new Mat();
-                var stats = new Mat();
-                var centroids = new Mat();
-                var connectivity = colorIndex == 1 ? PixelConnectivity.Connectivity4 : PixelConnectivity.Connectivity8;
-                var count = Cv2.ConnectedComponentsWithStats(mask, labels, stats, centroids, connectivity);
-                using (labels)
-                using (stats)
-                using (centroids)
+                var anchors = new List<(int Label, int X, int Y, int W, int H, int Area)>();
+                for (var label = 1; label < count; label++)
                 {
-                    var anchors = new List<(int Label, int X, int Y, int W, int H, int Area)>();
-                    for (var label = 1; label < count; label++)
-                    {
-                        var bx = stats.At<int>(label, 0);
-                        var by = stats.At<int>(label, 1);
-                        var bw = stats.At<int>(label, 2);
-                        var bh = stats.At<int>(label, 3);
-                        var area = stats.At<int>(label, 4);
-                        if (area < 2)
-                            continue;
-                        if (bw < 1 || bh < 1 || area > width * height * 0.1)
-                            continue;
-                        var cx = bx + bw / 2.0;
-                        var cy = by + bh / 2.0;
-                        if (ctx.Occupied.Any(r => r.Contains(cx, cy)))
-                            continue;
-                        anchors.Add((label, bx, by, bw, bh, area));
-                    }
+                    var bx = stats.At<int>(label, 0);
+                    var by = stats.At<int>(label, 1);
+                    var bw = stats.At<int>(label, 2);
+                    var bh = stats.At<int>(label, 3);
+                    var area = stats.At<int>(label, 4);
+                    if (area < 2 || bw < 1 || bh < 1 || area > width * height * 0.1)
+                        continue;
+                    if (InsideOccupied(bx, by, bw, bh))
+                        continue;
+                    anchors.Add((label, bx, by, bw, bh, area));
+                }
 
-                    anchors.Sort((a, b) => b.Area.CompareTo(a.Area));
-                    var tried = 0;
-                    foreach (var anchor in anchors)
-                    {
-                        if (tried >= 60)
-                            break;
-                        if (ctx.Occupied.Any(r => r.Contains(anchor.X + anchor.W / 2.0, anchor.Y + anchor.H / 2.0)))
-                            continue;
-                        tried++;
-                        var text = TryDecodeText(colorMasks.MaskBytes[colorIndex], bgrBytes, width, height,
-                            anchor.X, anchor.Y, anchor.W, anchor.H, colorIndex, ctx.Scale);
-                        if (text == null)
-                            continue;
-                        ctx.Objects.Add(text);
-                        ctx.Occupied.Add(Inflate(text.Bounds, 6));
-                    }
+                anchors.Sort((a, b) => b.Area.CompareTo(a.Area));
+                var tried = 0;
+                foreach (var anchor in anchors)
+                {
+                    if (tried >= 80)
+                        break;
+                    if (InsideOccupied(anchor.X, anchor.Y, anchor.W, anchor.H))
+                        continue;
+                    tried++;
+                    var text = TryDecodeText(colorMasks.MaskBytes[colorIndex], bgrBytes, width, height,
+                        anchor.X, anchor.Y, anchor.W, anchor.H, colorIndex, null);
+                    if (text == null || !IsPlausibleText(text))
+                        continue;
+                    ctx.Objects.Add(text);
+                    ctx.Occupied.Add(Inflate(text.Bounds, 6));
                 }
             }
+        }
+
+        // Pass 3: геометрические фигуры, линии и стрелки.
+        foreach (var colorIndex in ColorOrder)
+        {
+            var strictMask = colorMasks.Masks[colorIndex];
+            Mat? looseMask = null;
+            Mat? dilated = null;
+            var workMask = strictMask;
+            var connectivity = colorIndex == 1 ? PixelConnectivity.Connectivity4 : PixelConnectivity.Connectivity8;
+            if (colorIndex != 1 && colorIndex != 8)
+            {
+                looseMask = BuildLooseMask(bgrBytes, width, height, colorIndex,
+                    colorIndex == 2 ? 95 : 125);
+                dilated = new Mat();
+                using var dilateKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new CvSize(3, 3));
+                Cv2.Dilate(looseMask, dilated, dilateKernel, iterations: 1);
+                workMask = dilated;
+                connectivity = PixelConnectivity.Connectivity8;
+            }
+
+            var labels = new Mat();
+            var stats = new Mat();
+            var centroids = new Mat();
+            var count = Cv2.ConnectedComponentsWithStats(workMask, labels, stats, centroids, connectivity);
+            using (labels)
+            using (stats)
+            using (centroids)
+            {
+                for (var label = 1; label < count; label++)
+                {
+                    var bx = stats.At<int>(label, 0);
+                    var by = stats.At<int>(label, 1);
+                    var bw = stats.At<int>(label, 2);
+                    var bh = stats.At<int>(label, 3);
+                    var area = stats.At<int>(label, 4);
+                    if (area < 6 || bw <= 2 || bh <= 2 || (long)area > (long)width * height * 0.45)
+                        continue;
+                    if ((bx <= 1 || by <= 1 || bx + bw >= width - 1 || by + bh >= height - 1) &&
+                        area > 4000)
+                        continue;
+                    if (InsideOccupied(bx, by, bw, bh))
+                        continue;
+
+                    var comp = BuildComponent(labels, strictMask, label, bx, by, bw, bh);
+                    if (comp.Pixels.Count < 6)
+                        continue;
+                    var compLoose = looseMask != null
+                        ? BuildComponent(labels, looseMask, label, bx, by, bw, bh)
+                        : null;
+                    var dummyRing = new RingInfo { Scale = 3.0 };
+                    var result = ReconstructShape(comp, compLoose, dummyRing, colorIndex, bgrBytes,
+                        grayBytes, width, height, colorMasks.MaskBytes);
+                    if (result?.Data == null)
+                        continue;
+                    if (!IsPlausibleShape(result.Data, 3.0))
+                        continue;
+                    var bounds = result.Data.Bounds;
+                    if (ctx.Occupied.Any(r => r.Contains(bounds.X + bounds.Width / 2.0,
+                            bounds.Y + bounds.Height / 2.0)))
+                        continue;
+                    ctx.Objects.Add(result.Data);
+                    ctx.Occupied.Add(Inflate(bounds, 4));
+                }
+            }
+
+            dilated?.Dispose();
+            looseMask?.Dispose();
+        }
+
+        var textBlocks = ctx.Objects.Where(o => o.Kind == EditableObjectKind.Text)
+            .Select(o => o.Bounds).ToList();
+        if (textBlocks.Count > 0)
+        {
+            ctx.Objects.RemoveAll(o => o.Kind == EditableObjectKind.Number &&
+                                       textBlocks.Any(t =>
+                                           t.Contains(o.Bounds.X + o.Bounds.Width / 2.0,
+                                               o.Bounds.Y + o.Bounds.Height / 2.0) &&
+                                           t.Width * t.Height > o.Bounds.Width * o.Bounds.Height * 1.5));
         }
 
         if (diagnose)
@@ -1431,7 +1481,8 @@ public static class EditableFrameCodec
         if (comp.Pixels.Count == 0)
             return null;
 
-        var color = ResolveColor(bgrBytes, width, compLoose ?? comp, colorIndex);
+        var colorSource = comp.Pixels.Count >= 12 || compLoose == null ? comp : compLoose;
+        var color = ResolveColor(bgrBytes, width, colorSource, colorIndex);
         var s = ring.Scale;
         var area = comp.Pixels.Count;
         var bboxW = comp.MaxX - comp.MinX + 1;
@@ -1446,7 +1497,8 @@ public static class EditableFrameCodec
         var aspect = numW / (double)Math.Max(1, numH);
         var numFill = numComp.Pixels.Count / (double)Math.Max(1, numW * numH);
         if (aspect is > 0.7 and < 1.4 && numFill > 0.42 &&
-            numComp.MaxDist > Math.Max(5.5, s * 2.2))
+            numComp.MaxDist > Math.Max(5.5, s * 2.2) &&
+            CountOccupiedCorners(numComp, numW, numH) <= 1 && IsRoundComponent(numComp))
         {
             var number = DecodeNumber(numComp, color, numW, numH, s, bgrBytes, grayBytes, width, height);
             if (number != null)
@@ -1679,6 +1731,32 @@ public static class EditableFrameCodec
         return Math.Max(1, Math.Round(bestT));
     }
 
+    private static bool IsRoundComponent(ComponentData comp)
+    {
+        if (comp.Pixels.Count < 20)
+            return false;
+        var w = comp.MaxX - comp.MinX + 1;
+        var h = comp.MaxY - comp.MinY + 1;
+        var aspect = w / (double)Math.Max(1, h);
+        if (aspect is <= 0.72 or >= 1.38)
+            return false;
+        try
+        {
+            var local = comp.Pixels.Select(p => new CvPoint(p.X - comp.MinX, p.Y - comp.MinY)).ToArray();
+            var hull = Cv2.ConvexHull(local);
+            var hullArea = Math.Abs(Cv2.ContourArea(hull));
+            var circleArea = Math.PI * (w / 2.0) * (h / 2.0);
+            if (circleArea <= 1)
+                return false;
+            var ratio = hullArea / circleArea;
+            return ratio is >= 0.78 and <= 1.18;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static int CountOccupiedCorners(ComponentData comp, int w, int h)
     {
         var size = Math.Max(3, Math.Min(10, (int)Math.Round(Math.Min(w, h) * 0.08)));
@@ -1860,7 +1938,8 @@ public static class EditableFrameCodec
             return null;
         ulong pattern = 0;
         double puritySum = 0;
-        var samples = 3;
+        var samples = 5;
+        var totalSamples = samples * samples;
         for (var r = 0; r < PixelFont.GlyphRows; r++)
         for (var c = 0; c < PixelFont.GlyphCols; c++)
         {
@@ -1868,19 +1947,19 @@ public static class EditableFrameCodec
             for (var sy = 0; sy < samples; sy++)
             for (var sx = 0; sx < samples; sx++)
             {
-                var fx = left + (c + 0.30 + 0.40 * sx / (samples - 1)) * cell;
-                var fy = top + (r + 0.30 + 0.40 * sy / (samples - 1)) * cell;
+                var fx = left + (c + 0.12 + 0.76 * sx / (samples - 1)) * cell;
+                var fy = top + (r + 0.12 + 0.76 * sy / (samples - 1)) * cell;
                 var px = (int)Math.Floor(fx);
                 var py = (int)Math.Floor(fy);
                 if (px < 0 || py < 0 || px >= cols || py >= rows)
                     continue;
-                // Билинейная выборка маски для масштабированных изображений.
                 if (mask[py * cols + px] > 0)
                     on++;
             }
 
-            var bit = on >= (samples * samples) / 2.0 + 0.5;
-            var consistency = bit ? on / (double)(samples * samples) : 1.0 - on / (double)(samples * samples);
+            var fraction = on / (double)totalSamples;
+            var bit = fraction >= 0.42;
+            var consistency = bit ? fraction : 1.0 - fraction;
             puritySum += consistency;
             if (bit)
                 pattern |= 1UL << (r * PixelFont.GlyphCols + c);
@@ -1891,7 +1970,7 @@ public static class EditableFrameCodec
             return new GlyphMatch { Char = ' ', Purity = purity, IsBlank = true };
         if (PixelFont.TryGetChar(pattern, out var ch))
             return new GlyphMatch { Char = ch, Purity = purity, IsBlank = false };
-        if (allowFuzzy && cell < 3.1 && purity >= 0.65 &&
+        if (allowFuzzy && cell < 3.1 && purity >= 0.72 &&
             PixelFont.TryFindNearest(pattern, 5, out var fuzzy))
             return new GlyphMatch { Char = fuzzy, Purity = purity, IsBlank = false };
         return null;
@@ -1941,8 +2020,13 @@ public static class EditableFrameCodec
         for (var k = 1; k <= PixelFont.GlyphRows; k++)
             AddCell(anchorH / (double)k);
 
+        EditableObjectData? bestText = null;
+        var bestScore = -1;
         foreach (var cell in candidateCells)
         {
+            if (anchorW > cell * 6.0 || anchorH > cell * 9.0 ||
+                anchorW < cell * 0.4 || anchorH < cell * 0.4)
+                continue;
             for (var kx = 0; kx < PixelFont.GlyphCols; kx++)
             for (var ky = 0; ky < PixelFont.GlyphRows; ky++)
             {
@@ -1951,21 +2035,42 @@ public static class EditableFrameCodec
                 if (gx < -cell || gy < -cell)
                     continue;
                 var match = SampleGlyph(mask, width, height, gx, gy, cell);
-                if (match == null || match.IsBlank || match.Purity < 0.78)
+                if (match == null || match.IsBlank || match.Purity < 0.86)
                     continue;
 
                 var text = DecodeTextLineBlock(mask, bgrBytes, width, height, gx, gy, cell);
-                if (text == null)
+                if (text == null || !IsPlausibleText(text))
                     continue;
-                if (!VerifyTextRing(bgrBytes, width, height, text.Bounds, cell))
-                    continue;
-                text.Kind = EditableObjectKind.Text;
-                text.Color = Palette[colorIndex];
-                return text;
+                var nonSpace = text.Text.Count(ch => !char.IsWhiteSpace(ch));
+                var score = nonSpace * 1000 + text.Text.Length * 10 - (int)Math.Round(cell * 2);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestText = text;
+                }
             }
         }
 
-        return null;
+        if (bestText != null)
+        {
+            bestText.Kind = EditableObjectKind.Text;
+            bestText.Color = Palette[colorIndex];
+        }
+
+        return bestText;
+    }
+
+    private static bool IsPlausibleText(EditableObjectData text)
+    {
+        var nonSpace = new string(text.Text.Where(ch => !char.IsWhiteSpace(ch)).ToArray());
+        if (nonSpace.Length < 2)
+            return false;
+        var alnumCount = nonSpace.Count(char.IsLetterOrDigit);
+        if (alnumCount < 2 || alnumCount < nonSpace.Length * 0.3)
+            return false;
+        if (text.Bounds.Width < 4 || text.Bounds.Height < 4)
+            return false;
+        return true;
     }
 
     private static EditableObjectData? DecodeTextLineBlock(byte[] mask, byte[] bgrBytes, int width, int height,
@@ -1983,7 +2088,7 @@ public static class EditableFrameCodec
             if (probeX < -cell)
                 break;
             var m = SampleGlyph(mask, width, height, probeX, anchorGy, cell, allowFuzzy: true);
-            if (m == null || m.Purity < 0.74)
+            if (m == null || m.Purity < 0.80)
                 break;
             if (!m.IsBlank)
             {
@@ -2009,7 +2114,7 @@ public static class EditableFrameCodec
                 if (x >= width + cell)
                     break;
                 var m = SampleGlyph(mask, width, height, x, lineTop, cell, allowFuzzy: true);
-                if (m == null || m.Purity < 0.74)
+                if (m == null || m.Purity < 0.80)
                     break;
                 if (m.IsBlank)
                 {
