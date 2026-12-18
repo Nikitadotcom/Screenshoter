@@ -228,6 +228,16 @@
                                    VerticalAlignment="Center" FontSize="10" Width="14" TextAlignment="Center"
                                    Margin="6,0,0,0" />
                     </StackPanel>
+                    <TextBlock Text="Размер стрелки" Foreground="{DynamicResource MutedBrush}" FontSize="10"
+                               Margin="0,9,0,3" />
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Slider x:Name="ArrowSizeSlider" Style="{StaticResource DarkSlider}" Width="110" Height="22"
+                                Minimum="0.5" Maximum="2.5" Value="1"
+                                ValueChanged="ArrowSizeSlider_ValueChanged" />
+                        <TextBlock x:Name="ArrowSizeText" Text="1.0×" Foreground="{DynamicResource TextBrush}"
+                                   VerticalAlignment="Center" FontSize="10" Width="30" TextAlignment="Center"
+                                   Margin="6,0,0,0" />
+                    </StackPanel>
                     <TextBlock Text="Размер текста" Foreground="{DynamicResource MutedBrush}" FontSize="10"
                                Margin="0,9,0,3" />
                     <ComboBox x:Name="FontSizeCombo" Style="{StaticResource DarkComboBox}" Width="70" Height="26"
