@@ -400,6 +400,8 @@ public partial class EditorWindow : Window
         var centerX = rect.Left + rect.Width / 2;
         var centerY = rect.Top + rect.Height / 2;
 
+        _selectionBorder.Visibility = Visibility.Collapsed;
+
         var info = GetSelectedInfo();
         var isLinear = info != null && info.Kind is ElementKind.Line or ElementKind.Arrow;
 
@@ -411,6 +413,8 @@ public partial class EditorWindow : Window
                 _rotateHandle.Visibility = Visibility.Collapsed;
             if (_rotateLine != null)
                 _rotateLine.Visibility = Visibility.Collapsed;
+            if (_deleteHandle != null)
+                _deleteHandle.Visibility = Visibility.Collapsed;
 
             if (_selectedElement != null && info != null)
             {
@@ -478,13 +482,16 @@ public partial class EditorWindow : Window
             }
         }
 
-        var deleteSize = Math.Max(20, size * 1.7);
-        var deleteX = Math.Clamp(right - deleteSize / 2, deleteSize / 2,
-            Math.Max(deleteSize / 2, DrawCanvas.Width - deleteSize / 2));
-        var deleteY = top - size * 2;
-        if (deleteY < deleteSize / 2)
-            deleteY = top + deleteSize / 2;
-        Place(_deleteHandle, deleteX, deleteY, deleteSize);
+        if (!isLinear)
+        {
+            var deleteSize = Math.Max(20, size * 1.7);
+            var deleteX = Math.Clamp(right - deleteSize / 2, deleteSize / 2,
+                Math.Max(deleteSize / 2, DrawCanvas.Width - deleteSize / 2));
+            var deleteY = top - size * 2;
+            if (deleteY < deleteSize / 2)
+                deleteY = top + deleteSize / 2;
+            Place(_deleteHandle, deleteX, deleteY, deleteSize);
+        }
     }
 
     private static Rect GetLocalContentBounds(UIElement element)
